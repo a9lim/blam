@@ -555,12 +555,18 @@ halt-rounding slack equals the number of inexact divisions (96 units at
 
 ## Repository and release
 
-- The crate is 3.0.2: one `blam` binary over a `blc` substrate, the
+- The crate is 3.0.3: one `blam` binary over a `blc` substrate, the
   classical, quantum, and qALC pillars, and lab-gated research instruments.
   3.0 is a major release because `qalc`'s public types changed and a few
   internal helpers became crate-private; the GitHub release v3.0.0 lists
-  every break. 3.0.1 and 3.0.2 change no interface; 3.0.2 makes the lazy
-  machine charge a step per readback job, so `--steps` is a hard cap.
+  every break. 3.0.1 through 3.0.3 change no default-feature interface;
+  3.0.2 makes the lazy machine charge a step per readback job, so `--steps`
+  is a hard cap, and 3.0.3 retires the lab-only `slots` and `selfint`
+  searches with the condensed self-interpreter record.
+- Generator-written Lean (the qALC exporters' composed-differential,
+  canonical-sector and readback-Gram modules, and the certificate
+  registries) is marked `linguist-generated` in `.gitattributes`, so
+  GitHub's language statistics count only the handwritten proofs.
 - Checkpoints are `blamckpt v5`, and memo files use the shared tag-first
   codec; older cache files are invalid. Nothing in `data/` uses either.
 - CI runs on pushes to `main` and pull requests into it, not on `dev`: one
