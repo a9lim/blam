@@ -328,9 +328,13 @@ pub fn run(argv: &[String]) -> R<()> {
         "# A t s k count | H t s k j count | halt n count; t: 0 neutral NF, 1 abstraction NF"
     )
     .map_err(io)?;
-    for n in min_n as usize..=max_n as usize {
-        if acc.halt[n] > 0 {
-            writeln!(w, "halt {n} {}", acc.halt[n]).map_err(io)?;
+    for (n, &c) in acc.halt[..=max_n as usize]
+        .iter()
+        .enumerate()
+        .skip(min_n as usize)
+    {
+        if c > 0 {
+            writeln!(w, "halt {n} {c}").map_err(io)?;
         }
     }
     let ns = acc.halt.len();

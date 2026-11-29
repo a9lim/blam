@@ -293,16 +293,16 @@ impl crate::ckpt::CkptRecord for Tally {
             "S" => {
                 let mut number = || fields.next()?.parse::<u64>().ok();
                 self.programs = number()?;
-                for i in 0..3 {
-                    self.selection[i] = number()?;
+                for x in &mut self.selection {
+                    *x = number()?;
                 }
                 self.halt_programs = number()?;
                 self.error_programs = number()?;
                 self.running_programs = number()?;
                 self.branched_programs = number()?;
                 self.coherent_programs = number()?;
-                for i in 0..3 {
-                    self.capacity[i] = number()?;
+                for x in &mut self.capacity {
+                    *x = number()?;
                 }
                 self.halt = ExactSum::parse_ckpt(&mut fields)?;
                 self.error = ExactSum::parse_ckpt(&mut fields)?;

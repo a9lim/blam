@@ -233,17 +233,17 @@ impl crate::ckpt::CkptRecord for Tally {
                 self.programs = num()?;
                 self.leaves = num()?;
                 self.halt_n = num()?;
-                for i in 0..5 {
-                    self.err_n[i] = num()?;
+                for x in &mut self.err_n {
+                    *x = num()?;
                 }
                 self.unk_n = num()?;
                 self.unk_by_trans = num()?;
-                for i in 0..3 {
-                    self.cap_n[i] = num()?;
+                for x in &mut self.cap_n {
+                    *x = num()?;
                 }
                 self.none_mass_n = num()?;
-                for i in 0..SECT {
-                    self.sect_n[i] = num()?;
+                for x in &mut self.sect_n {
+                    *x = num()?;
                 }
                 self.forked = num()?;
                 self.fate_div = num()?;
@@ -265,14 +265,14 @@ impl crate::ckpt::CkptRecord for Tally {
                 self.err_mass = ExactSum::parse_ckpt(&mut it)?;
                 self.unk_mass = ExactSum::parse_ckpt(&mut it)?;
                 self.cap_mass = ExactSum::parse_ckpt(&mut it)?;
-                for i in 0..SECT {
-                    self.sect_mass[i] = ExactSum::parse_ckpt(&mut it)?;
+                for x in &mut self.sect_mass {
+                    *x = ExactSum::parse_ckpt(&mut it)?;
                 }
-                for i in 0..4 {
-                    self.m1[i] = ExactSum::parse_ckpt(&mut it)?;
+                for x in &mut self.m1 {
+                    *x = ExactSum::parse_ckpt(&mut it)?;
                 }
-                for i in 0..16 {
-                    self.m2[i] = ExactSum::parse_ckpt(&mut it)?;
+                for x in &mut self.m2 {
+                    *x = ExactSum::parse_ckpt(&mut it)?;
                 }
                 Some(())
             }
