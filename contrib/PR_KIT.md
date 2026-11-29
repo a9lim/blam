@@ -19,9 +19,11 @@ instrumental, so they can be written out in full when the PRs go up.
     `int4.lam`: our rewrite read `(11)^i 10` as a unary index and broke on
     `11` before an abstraction or application. The branch now changes 39
     programs and saves 1,142 bits.
-- Point blam links at the latest release tag (`v3.0.2`), which carries the
-  162's record, the separated-class bound, the Lean self-interpreter proofs,
-  and the golf record (`docs/classical/golf.md`).
+- Point blam links at the latest release tag (`v3.0.3`), which carries the
+  162 as the separated class's minimum, the 46-bit global floor in Lean, the
+  Lean self-interpreter proofs, and the golf record
+  (`docs/classical/golf.md`). The full self-interpreter research record is
+  at tag `selfint-record-2026-11-25`.
 - The fork's `master` is unchanged: upstream plus `uni.rs`. blam's `ref/AIT`
   pins it, and blam's CI checks that it only *adds* files over upstream.
   - `golf` modifies upstream files, so it must not land on the fork's master.
@@ -175,8 +177,7 @@ Tromp's review restoring his `int4`. Nothing for #13 is waiting to be sent.
     value `λz.I` is the same six bits as the input symbol `1`; the 168's
     parser as its own continuation gave a 180-bit universal machine (it no
     longer works with the new reader).
-  - Pointer: `docs/classical/self-interpreter/interpreter.md` (and
-    `universal.md` for the 175/187).
+  - Pointer: `docs/classical/self-interpreter/interpreter.md`.
 - **Busy-beaver and Ω results** (if still worth mentioning):
   - His A333479 values BBλ(33) = 1,812, BBλ(34) = 327,686,
     BBλ(35) = 38,127,987,424,941, independently confirmed: his BB.txt hand

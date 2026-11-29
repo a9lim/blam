@@ -335,11 +335,13 @@ impl Store {
         let p = self.pos_of(q).expect("measure on non-live qubit");
         let bit = 1usize << p;
         let mut kept = Vec::with_capacity(self.amps.len() / 2);
-        for i in 0..self.amps.len() {
-            if (i & bit != 0) == outcome_one {
-                kept.push(self.amps[i]);
-            }
-        }
+        kept.extend(
+            self.amps
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| (i & bit != 0) == outcome_one)
+                .map(|(_, &a)| a),
+        );
         self.amps = kept;
         self.epochs[q as usize] = None;
         self.live.remove(p);

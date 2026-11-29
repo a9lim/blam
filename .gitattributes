@@ -1,0 +1,15 @@
+# Lean written by a generator: proof evidence, regenerated only through the
+# named tool, never edited by hand. Marking it generated keeps it out of
+# GitHub's language statistics and collapses it in diffs; the files stay
+# tracked and kernel-checked as before.
+
+# qALC exporters (qalc/README.md)
+qalc/QalcComposedDifferential_*.lean linguist-generated=true
+qalc/QalcCanonicalSector_*.lean linguist-generated=true
+qalc/QalcReadbackGram_*.lean linguist-generated=true
+
+# Certificate registries: `blam cert lean` and tools/certificates/
+lean/Certs.lean linguist-generated=true
+lean/Certs/*.lean linguist-generated=true
+lean/BusyBeaver.lean linguist-generated=true
+lean/Blc/BB35Large.lean linguist-generated=true
