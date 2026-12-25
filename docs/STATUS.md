@@ -202,9 +202,10 @@ floor and the search logs are at tag `selfint-record-2026-11-25`.
 ### AIT golf
 
 `classical/golf.md`: certified β-golf shrinks 44 of the 117 tromp/AIT
-programs by 463 bits in all (`data/golf/sweep.tsv`). The upstream branch,
-[tromp/AIT#13](https://github.com/tromp/AIT/pull/13), changes 39 programs by
-1,142 bits, every one as a readable source: 36 of the β-golf gains, several
+programs by 463 bits in all (`data/golf/sweep.tsv`, taken before the merge).
+[tromp/AIT#13](https://github.com/tromp/AIT/pull/13), merged 2026-12-20,
+changed 39 programs by 1,142 bits, every one as a readable source: 36 of the
+β-golf gains, several
 beyond the sweep (`tweet` 2230 → 2134, `loader` 1797 → 1781,
 `pairup_Kp` 1402 → 1270), and hand redesigns. The IOCCC BLC8 machine goes from
 344 bits (43 bytes) to 304 strict (38 bytes) and 283 non-strict (36 bytes),
@@ -213,17 +214,24 @@ beyond the sweep (`tweet` 2230 → 2134, `loader` 1797 → 1781,
 reader, give `ko2kp` 540 (so KP(x) ≤ KO(x) + 540), `nf` 535, and
 the pairup programs 756, 651 and 1270 (the last two on contract-valid inputs
 only); `int.lam` is 162 and `uni.lam` 184 strict, 172 non-strict. Artifacts are in
-`data/golf/machines/`. Tromp's review is under way: about a dozen programs
-pass; `int4` stays at his 189, since its `11` weakens any term and no
-correct redesign beats it (`classical/golf.md`).
+`data/golf/machines/`. `int4` stays at Tromp's 189, since its `11` weakens
+any term and no correct redesign beats it. Since the merge Tromp has put
+`SKint` back at his 144 and replaced `loader.lam` with a 1130-bit adaptation
+of maxilism's CoC programs, keeping the 1781 as `loader_1797.lam`; the other
+38 sources stand, 1,134 bits, and `int.lam` and `uni.lam` compile upstream to
+the bits the Lean proofs are about (`classical/golf.md` §Upstream).
 
 ### Running programs: blc and uni
 
 `classical/programs.md` is the contract. `blam blc` reimplements Tromp's
 `blc`, all 31 actions, and `blam uni` his `uni`; both run on the
 call-by-need machine with lazily read stdin. Evidence, from `tools/ait/` on a
-frozen binary against Tromp's tools built from the pinned corpus (`blc` with
-GHC 9.10.3; `uni.rs` with rustc), all three harnesses in 11 minutes:
+frozen binary against Tromp's tools (`blc` with GHC 9.10.3; `uni.rs` with
+rustc), all three harnesses in 11 minutes. Only `actions.py` reads the
+corpus's programs, and its count is from the pin before tromp/AIT#13
+(`47b51dd`, 117 programs): the 42 programs that changed or arrived with the
+merge are covered so far by the compiler line alone. The sources of
+Tromp's `blc` and `uni.rs` are unchanged at the current pin.
 
 - **Actions** (`actions.py`, 117 programs × 26 actions): 2,791 pairs
   byte-identical, 0 different; 247 finish on neither side (normal forms of
@@ -243,8 +251,9 @@ GHC 9.10.3; `uni.rs` with rustc), all three harnesses in 11 minutes:
   three counts unchanged: `uni_diff.py` reproduces them on a frozen binary,
   and `tools/ait/pairs.py` sets no step budget, so `actions.py` and
   `runs.py` cannot see the charge.
-- **Compiler**: `blc::notation::compile` matches `tools/blcc.py` on all 117
-  programs, in 0.97 s for the corpus against blcc.py's 5 s.
+- **Compiler**: `blc::notation::compile` matches `tools/blcc.py` on all 118
+  programs of the current pin, in 1.4 s for the corpus against blcc.py's
+  5 s.
 - **Speed** (M5 Max, 100 KB identity programs): `blam blc run8` 0.10 s
   against Tromp's `blc` 0.51 s; `blam uni` 0.67 s against `uni.c` 0.19 s.
   Tromp's `bf.lam` on `hw.bf` prints `Hello World!` in 0.03 s and 5 MB, where
@@ -286,13 +295,18 @@ GHC 9.10.3; `uni.rs` with rustc), all three harnesses in 11 minutes:
    applied to the stream x\*) would bound the true gap from below as the
    census bounds c. The census range lies below the self-interpreter floor (46),
    so those gaps will mostly measure pairing overhead.
-7. **AIT golf:** tromp/AIT#13 is in Tromp's review (about a dozen programs
-   pass; `int4` withdrawn, his 189 stands). Terms
-   that Tromp's compiler will not keep as sources: `tree_ordinals` 715
-   against its 726 source, and `loader` 1779 / `tweet` 2130 against 1781 /
-   2134, which need two names bound side by side. Finishers from
-   `pairup_Kp` 1273 and `bf` 806 did not complete. The next BLC8 byte
-   boundaries, 296 strict and 280 non-strict, need another structural step.
+7. **AIT golf:** tromp/AIT#13 is merged. The sweep has not been rerun at
+   the new pin; a partial run (26 of the 42 changed files) found one more
+   bit each in `bf` (805), `pairup_Kp` (1269) and `squares` (216), and
+   nothing in `int.lam`, `uni.lam`, `uni8`, `uni28`, `uniK`, `blc`, `ko2kp`
+   or `nf`; `uni2`, both loaders and `tweet` are among the 16 it did not
+   reach. `tweet` still embeds the old loader's `derive`:
+   with `loader.lam`'s `s` in its place (`s a adda m1`) it compiles to 1495
+   against 2134, its growth claim unchecked. Terms that Tromp's compiler
+   will not keep as sources: `tree_ordinals` 715 against its 726 source, and
+   `loader_1797` 1779 / `tweet` 2130 against 1781 / 2134, which need two
+   names bound side by side. The next BLC8 byte boundaries, 296 strict and
+   280 non-strict, need another structural step.
 8. **Discrete Solomonoff induction:** measure Church bit-list decode coverage
    and build prefix-tree conditional predictions under `m` and `S`. Infinite
    streams belong to the separate monotone-machine `ref/AIT` lane.
@@ -312,8 +326,9 @@ GHC 9.10.3; `uni.rs` with rustc), all three harnesses in 11 minutes:
    the width-bearing abstraction may capture its nearest exterior variable
    once (`one_spare_capture`), and the grids of the classes already met.
    Excluding size 45 took 454 CPU-minutes and 15.6 MB of Lean source, and
-   each size has about doubled both. The 162's reader is on the fork's golf
-   branch (tromp/AIT#13): `int.lam` 162, `uni.lam` 184 / 172 (`classical/golf.md`).
+   each size has about doubled both. The 162's reader is in tromp/AIT since
+   #13: `int.lam` 162, `uni.lam` 184 / 172, the same bits as
+   `data/self-interpreter/machines/` (`classical/golf.md`).
 10. **`blam uni` throughput:** within 4× of `uni.c` on byte streams. The next
    lever is allocation: a slab with index-based reference counts (or the
    open global-allocator decision) would remove most of malloc/free and the
@@ -578,9 +593,10 @@ halt-rounding slack equals the number of inexact divisions (96 units at
   additivity when their files change; only CI gates a release. The crate
   makes no MSRV promise. The exhaustive qALC Python batteries and Lean proof
   checks are explicit local commands.
-- `ref/AIT` is pinned to the additive a9lim/AIT fork at `47b51dd`. The fork's
-  `golf` branch is tromp/AIT#13, rebased on upstream master; `uni-rs` carries
-  the drafted `uni.rs` PR (`contrib/PR_KIT.md`), not yet opened.
+- `ref/AIT` is pinned to the additive a9lim/AIT fork at `9935665`: upstream
+  master `dacd889` (2026-12-22, after #13) plus `uni.rs`. The fork's `golf`
+  branch is merged upstream; `uni-rs` carries the drafted `uni.rs` PR
+  (`contrib/PR_KIT.md`), not yet opened.
 
 ### Accepted operational risks
 

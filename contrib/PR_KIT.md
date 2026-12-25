@@ -6,28 +6,26 @@ instrumental, so they can be written out in full when the PRs go up.
 
 ## Where things are
 
-- Two branches on the a9lim/AIT fork, each rebased on upstream master:
-  - `uni-rs`: one commit, `uni.rs` at the repo root. Not opened yet.
-  - `golf`: [tromp/AIT#13](https://github.com/tromp/AIT/pull/13), opened
-    2026-10-20 with a short body; Tromp is travelling and will review at the
-    end of October. 61 commits, one per program and change, so Tromp can take
-    any subset: the original fourteen (uni8, uni28, int4, ko2kp, nf, the
-    pairups, then the 165's reader in six programs), forty more pushed the
-    same day, and on 2026-10-21 the 162's reader in the same six programs
-    (int.lam, uni.lam, int4, ko2kp, nf, pairup_Kp) plus a comment fix in
-    ko2kp. On 2026-11-04, answering Tromp's review, a commit restores his
-    `int4.lam`: our rewrite read `(11)^i 10` as a unary index and broke on
-    `11` before an abstraction or application. The branch now changes 39
-    programs and saves 1,142 bits.
+- `golf` ([tromp/AIT#13](https://github.com/tromp/AIT/pull/13)) is merged.
+  Tromp reviewed about a dozen programs in November, the `int4` rewrite was
+  withdrawn (his 189 stands), and on 2026-12-20 he merged the whole branch:
+  39 programs, 1,142 bits. He has edited some of its files on master since;
+  `docs/classical/golf.md` §Upstream lists what changed (`SKint` is back at
+  his 144, the rest stands). The fork's `golf` branch is contained in
+  upstream master and can be deleted.
+- `uni-rs`: one commit, `uni.rs` at the repo root. Not opened yet. It sits
+  on upstream master as of 2026-09-23 (`c134cf1`) and adds one file, so it
+  still merges cleanly.
 - Point blam links at the latest release tag (`v3.0.3`), which carries the
   162 as the separated class's minimum, the 46-bit global floor in Lean, the
   Lean self-interpreter proofs, and the golf record
   (`docs/classical/golf.md`). The full self-interpreter research record is
   at tag `selfint-record-2026-11-25`.
-- The fork's `master` is unchanged: upstream plus `uni.rs`. blam's `ref/AIT`
+- The fork's `master` is upstream master plus `uni.rs`. blam's `ref/AIT`
   pins it, and blam's CI checks that it only *adds* files over upstream.
-  - `golf` modifies upstream files, so it must not land on the fork's master.
-  - After either PR merges, bump the pin deliberately.
+  - A branch that modifies upstream files must not land on the fork's
+    master.
+  - After a PR merges, sync the fork's master and bump the pin deliberately.
 
 ## Who did the work (for both PRs and the letter)
 
@@ -109,14 +107,11 @@ instrumental, so they can be written out in full when the PRs go up.
   `(cat hilbert; echo '12') | ./uni`, if Tromp wants it.
 - **Credit:** see above.
 
-## PR 2: `golf` (tromp/AIT#13, open)
+## `golf` (tromp/AIT#13, merged 2026-12-20)
 
-a9 opened it with a two-line body and has since retitled it
-"162 bit self-interpreter". The commit messages carry each change's design
-note and verification, so the body can stay short. a9 posted a summary
-comment with a size table on 2026-10-20, a second one on 2026-10-21 with
-the six rows the 162's reader changed, and on 2026-11-05 a reply to
-Tromp's review restoring his `int4`. Nothing for #13 is waiting to be sent.
+Nothing for #13 is waiting to be sent. What a second PR could carry is on
+the STATUS docket (AIT golf) and in `docs/classical/golf.md` §Upstream; a9
+decides whether to send one.
 
 ## Letter to John
 
@@ -127,7 +122,7 @@ Tromp's review restoring his `int4`. Nothing for #13 is waiting to be sent.
   the work.
 - **The two PRs.**
   - `uni.rs`: byte-identical with uni.py, about 18× faster.
-  - `golf` (#13, already open): int.lam 168 → 162, uni.lam 190 → 184
+  - `golf` (#13, merged 2026-12-20): int.lam 168 → 162, uni.lam 190 → 184
     (non-strict 178 → 172), and 37 more programs, 1,142 bits in all.
 - **His tools in blam (3.0.0).** `blam blc ACTION FILE` is his `blc`, all
   31 actions, without GHC; `blam uni` is his universal machine.
@@ -141,8 +136,9 @@ Tromp's review restoring his `int4`. Nothing for #13 is waiting to be sent.
   - Maybe useful to him: a GHC-free `blc` for people trying the repo.
   - The golf sources: the IOCCC BLC8 machine is down from 43 bytes to 38
     (36 non-strict), KP(x) ≤ KO(x) + 540, pairup_Kp 1402 → 1270, Loader's
-    number in 1781 bits, and int.lam's parser is now in ko2kp, nf and
-    the pairup programs.
+    number in 1781 bits (his `loader_1797.lam` now; `loader.lam` is the
+    1130-bit adaptation of maxilism's CoC programs), and int.lam's parser
+    is now in ko2kp, nf and the pairup programs.
 - **The self-interpreter: 162 bits** (165 when the PR was opened).
   - The 162's reader: `list I` makes the first cell its own selection, so
     the zero branch is the tail itself, and the second-tag stage is passed

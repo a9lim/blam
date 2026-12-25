@@ -136,7 +136,7 @@ proven.
   against Tromp's 178 and 190, and Lean proves all four universal
   ([interpreter](docs/classical/self-interpreter/interpreter.md)). The full
   research record behind these results is at tag `selfint-record-2026-11-25`.
-- **The rest of tromp/AIT** ([golf](docs/classical/golf.md), sent upstream as
+- **The rest of tromp/AIT** ([golf](docs/classical/golf.md), merged upstream as
   [tromp/AIT#13](https://github.com/tromp/AIT/pull/13)): 39 programs shrink by
   1,142 bits in all. The IOCCC BLC8 universal machine goes from 43 bytes to 38
   (strict) and 36 (non-strict), the bytewise BLC2 machine from 500 to 390
