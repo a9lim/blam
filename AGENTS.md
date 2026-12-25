@@ -36,6 +36,16 @@ work; moving numbers live there, not here.
   touches what it checks (its inputs, generators, ledgers or encodings
   included), and not otherwise. CI runs only on `main` and pull requests into
   it, so on `dev` the bar is local.
+- **Ask a9 before any run longer than 10 minutes.** A sweep, regeneration,
+  battery, differential, search or Lean build expected to pass 10 minutes of
+  wall-clock waits for a9's go-ahead, on any machine (the Mac, jobe, a
+  rented box) and whether it runs whole, in shards or in a subagent. Say
+  what it would settle, the estimate and where it would run; when the
+  estimate is a guess, time a small slice first. A request for a sync, a
+  status or a quick check is answered from measurements that take seconds,
+  with the longer run named as an option. A pin bump or a moved input is not
+  by itself a reason to regenerate canonical data: record what the data was
+  taken at and ask.
 - `data/` holds results, not scratch, and only canonical generations live in
   the tree: `data/classical/` (census, frontier, Solomonoff/speed, Ω, coding),
   `data/quantum/` (operator census, skeleton manifest), `data/qalc/`
