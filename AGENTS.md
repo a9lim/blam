@@ -7,16 +7,17 @@ docket. Durable classical and quantum architecture, proof plans, and research
 records live under `docs/`. Canonical measurement outputs live in `data/`;
 standing protocols are runnable from `scripts/`.
 
-This file carries the conventions and operational facts that must be in hand
-before changing the project. Read `docs/STATUS.md` before research or docket
-work; moving numbers live there, not here.
+This file carries the conventions and operational facts behind the code.
+Moving numbers live in `docs/STATUS.md`, not here, so research or docket work
+starts from there.
 
-## Ground rules
+## The ground
 
 - `ref/AIT` is a submodule pinned to the a9lim/AIT fork: upstream tromp/AIT
   plus additive commits only (currently one, `uni.rs` at the root; CI enforces
-  additivity). Treat it read-only here; fork changes happen in their own
-  clone, land on the fork's master, then a deliberate pin bump. Initialize with
+  additivity). The checkout here only reads it: fork changes happen in their
+  own clone, land on the fork's master, and arrive through a deliberate pin
+  bump. Initialize with
   `git submodule update --init`. Nothing in CI reads it beyond the additivity
   check, and `tests/tromp_vectors.rs` inlines its vectors, so the whole test
   suite passes without the clone. `tools/golf/sweep.py` reads its `.lam`
@@ -28,14 +29,25 @@ work; moving numbers live there, not here.
   beta_total columns must match `data/classical/census_table.txt` exactly;
   escal is reported, not failed, because memos and scheduling move it by
   design and a range that does not start at 4 runs without the smaller
-  sizes' memos. Canonical census rows are invariants: treat drift in the
-  compared columns as a bug in the change, not a discovery. A dispatcher
+  sizes' memos. Canonical census rows are invariants, so drift in the
+  compared columns means a bug in the change, not a discovery. A dispatcher
   change also runs `cargo test --release --bin blam
   lab_subcommands_are_named_either_way` under default features. Beyond that,
-  run a battery, differential, recertification or Lean build when the change
-  touches what it checks (its inputs, generators, ledgers or encodings
-  included), and not otherwise. CI runs only on `main` and pull requests into
+  a battery, differential, recertification or Lean build earns its time when
+  the change touches what it checks (its inputs, generators, ledgers or
+  encodings included), and not otherwise. CI runs only on `main` and pull requests into
   it, so on `dev` the bar is local.
+- **Runs past 10 minutes are a9's call** (a9, 2026-12-25). A sweep,
+  regeneration, battery, differential, search or Lean build expected to pass
+  10 minutes of wall-clock waits for their go-ahead, on any machine (the Mac,
+  jobe, a rented box) and whether it runs whole, in shards or in a subagent.
+  What they decide from is what it would settle, the estimate and where it
+  would run; when the estimate is a guess, a small timed slice firms it up. A
+  request for a sync, a status or a quick check is answered from measurements
+  that take seconds, with the longer run named as an option. A pin bump or a
+  moved input is not by itself a reason to regenerate canonical data: what
+  the data was taken at goes on record, and the regeneration is a question
+  for a9.
 - `data/` holds results, not scratch, and only canonical generations live in
   the tree: `data/classical/` (census, frontier, Solomonoff/speed, Ω, coding),
   `data/quantum/` (operator census, skeleton manifest), `data/qalc/`
@@ -43,8 +55,8 @@ work; moving numbers live there, not here.
   `data/self-interpreter/`, and `data/golf/`. Filenames are unversioned where
   a bound can advance: the covered range is stated in the file and
   `docs/STATUS.md`, superseded generations live in git history, and a bound
-  bump regenerates in place. Regenerate rather than hand-edit via
-  `scripts/census-regen.sh`, `scripts/solomonoff-regen.sh`,
+  bump regenerates in place. Files change only by regeneration, never by
+  hand, so each one is reproducible from its script: `scripts/census-regen.sh`, `scripts/solomonoff-regen.sh`,
   `scripts/omega-regen.sh`, `scripts/coding-regen.sh`, `scripts/bb-regen.sh`,
   and `scripts/qalc-census-extend.sh`.
 - **Certified adjudications.** Direct BB exclusions are seeded in
@@ -59,15 +71,16 @@ work; moving numbers live there, not here.
   unknown inventory in `speed_floors.txt`, checked against census counts and
   all existing frontier/certificate entries; the final
   frontier/diverger/halter partition must match exactly. The census table
-  prints only 16 unknowns per size: never reconstruct the frontier from its
-  printed examples.
+  prints only 16 unknowns per size, so its printed examples are not the
+  frontier.
 - **The true Ω.** `data/classical/omega.txt` reads the census table and
-  frontier plus `bb_halts.tsv`, so rerun `scripts/omega-regen.sh` whenever any
-  of them moves (`--reuse-leaves` after a certificate-only trim). Its leaf
+  frontier plus `bb_halts.tsv`, so it goes stale whenever any of them moves;
+  `scripts/omega-regen.sh` refreshes it (`--reuse-leaves` after a
+  certificate-only trim). Its leaf
   table comes from `blam omega leaves 41`, which judges each open term once,
   through its minimal closure; `tools/omega/bound.py`'s leaf/structural
-  subtraction needs that depth-independent predicate, so never reintroduce
-  per-closure judgements. `scripts/omega-estimate.sh` is a statistical
+  subtraction needs that depth-independent predicate, and per-closure
+  judgements, which it replaced, would break it. `scripts/omega-estimate.sh` is a statistical
   estimate, not a certificate.
 
 ## Conventions that will bite you
@@ -84,7 +97,7 @@ work; moving numbers live there, not here.
 - I/O polarity is inverted from intuition: `0` → true = λx.λy.x.
 - Checked-in `.blc` goldens in `ref/AIT` are post-beam-search
   (`optimize 57 2 1`). Byte-exact targets need that pass; `bin/take1k.blc` is
-  a stale golden, so do not target it.
+  a stale golden, not a target.
 - `tools/blcc.py` is the encoder oracle (reproduces eight repo goldens
   byte-exactly, no GHC needed); `blc::notation::compile` is the Rust
   compiler it checks. `ref/AIT`'s `uni.py`, `uni.rb`, and siblings work as
@@ -100,8 +113,8 @@ work; moving numbers live there, not here.
   kernel-checks `selfintSizeBound_46`. They import about 140 in-tree
   `Blc/Selfint*` modules (`lean/README.md`, "The global floor"), so an edit to
   any of those, a comment included, invalidates the cached floor build, and a
-  cold rebuild is many CPU-hours. Touch them only when the change is worth
-  rerunning the script.
+  cold rebuild is many CPU-hours. Every edit there costs a rerun of the
+  script.
 - A self-interpreter or universal-machine candidate is a hypothesis until
   `tools/self-interpreter/battery.py` passes it; the battery compares
   β-normal forms, so η-only-correct interpreters fail it by design.
@@ -111,8 +124,9 @@ work; moving numbers live there, not here.
 The library has a `blc` substrate, three semantic pillars (`classical`,
 `quantum`, and `qalc`), and a `lab` layer behind its own feature. The `blam`
 binary dispatches through `src/cli/`. Lab-gated subcommands are recognised
-without the feature and explain how to enable themselves; do not delete those
-dispatcher arms.
+without the feature and explain how to enable themselves, so their dispatcher
+arms look dead under default features while doing that work
+(`lab_subcommands_are_named_either_way` pins them).
 
 ### Classical
 
@@ -128,7 +142,7 @@ first KN rung) followed on a survivor by `adjudicate_slow` (the rest), so a
 scheduler that runs the cheap half of a size class before the expensive half
 gets identical verdicts by construction rather than by parallel maintenance.
 The rescue cap's headroom over the largest successful rescue is thin (STATUS
-has the numbers): raise `--rescue` before running n=42. The second KN rung's
+has the numbers), so n=42 will want a higher `--rescue`. The second KN rung's
 64× transition cap reroutes exactly one term in 4..40 (n=39) through
 escalation to the same halt; both transition trims are verdict-identical on
 full sweeps. A census 4..40 takes about 21 s wall and 5.3 CPU-minutes on
@@ -157,12 +171,12 @@ the M5 Max; user time is the stable number, wall tracks ambient load.
   `--work-mult` / `--probe-fuel`. `cert search` has no engine knobs — its budgets are the
   `head_step` steps / nodes / lemma-steps triple, not the work meter.
 - `blc::enumerate`: tasks are bit-reversal-interleaved on purpose. Expensive
-  terms cluster by enumeration prefix and rayon splits by index range; do not
-  simplify the order back.
+  terms cluster by enumeration prefix and rayon splits by index range, so a
+  plain order would hand the expensive terms to one split.
 - The `solomonoff` driver also owns the speed-prior (Levin) surface
   (`docs/classical/speed.md` is the contract). Two unit grids coexist in its
   outputs: m/Ω masses are 2⁻⁶⁴ units, speed masses are 2⁻¹²⁸ units with
-  directed rounding — do not mix them when post-processing. Unknowns are
+  directed rounding, so post-processing that mixes them is off by 2⁶⁴. Unknowns are
   charged on the upper side only, at t-floors read from the machine's
   fuel-death counters (`Machine::last_steps`; on a β death the counter
   includes the contraction it could not fund).
@@ -179,8 +193,8 @@ the M5 Max; user time is the stable number, wall tracks ambient load.
 - The λ-wrap memo reuses a body's escalation-tier verdict for Halt/Diverge
   only. A hit proves the body closed via prefix-freeness; nf+2, same steps,
   chains propagate. Unknown is a resource outcome, not a fate, so seed-Unknown
-  wraps run the ordinary ladder. Do not extend the memo to Unknowns; that
-  reuse was built and deliberately removed.
+  wraps run the ordinary ladder. Extending the memo to Unknowns was built
+  once and deliberately removed for that reason.
 - The no-whnf head memo kills App-rooted terms whose head is a
   spine-certified no-whnf diverger (the escalation engine threads a spine
   flag; history and redloop fires on the root's own head chain qualify,
@@ -209,28 +223,28 @@ the M5 Max; user time is the stable number, wall tracks ambient load.
   Unknown/Diverge attribution at App-rooted compositions and for the escal
   column — memo files are part of the delta protocol, not a speedup.
 - The census's trailing `# redloop:` line reads process-global atomics, so a
-  *resumed* run counts only the fires it recomputed. Compare that line between
-  monolithic runs only.
+  *resumed* run counts only the fires it recomputed; the line compares only
+  between monolithic runs.
 
 ### Running programs
 
 `blam blc` (Tromp's `blc`, action for action) and `blam uni` (his universal
-machine) are specified in `docs/classical/programs.md`; keep that contract
-and the code in step.
+machine) are specified in `docs/classical/programs.md`, and that contract and
+the code move together.
 
 - They run on `classical::lazy`, the call-by-need machine, never on KN: KN is
   call-by-name and keeps its whole environment history, so a program that
   leans on sharing (Tromp's `bf.lam`) produces nothing on it. Conversely,
-  `lazy`'s β-counts count shared redexes once and must never feed a census,
-  Solomonoff, or speed-prior number. `blam normalize` stays on KN.
+  `lazy`'s β-counts count shared redexes once, so they would understate any
+  census, Solomonoff, or speed-prior number they fed. `blam normalize` stays on KN.
 - `lazy`'s memory cap is checked where objects are born (`born()`), and
   machine-stack and readback entries are counted the same way
   (`push_frame`, `push_job`). Any new allocation or push site must go
   through the counted paths, or the cap stops being hard.
 - Standard input is read lazily (`Lazy::normalize_input`, `src/cli/feed.rs`):
   the run's root is `λI. body`, and an input thunk asks for one byte when a
-  cell is first demanded. Never read stdin to its end up front: a program
-  that ignores its input (`primes.lam`) must not wait for it.
+  cell is first demanded. Reading stdin to its end up front would make a
+  program that ignores its input (`primes.lam`) wait for it.
 - `classical::io::Reader` must stay O(1) memory per output cell (an endless
   list is the normal case); it tracks depth with a cell counter, not a frame
   stack.
@@ -241,7 +255,7 @@ and the code in step.
   rather than a misreading. The contract is against `uni.rs`: its success
   means blam's identical output, its failure blam's failure. Where the
   output breaks uni's protocol the reference interpreters disagree with
-  one another; do not chase one of them there.
+  one another, so there is no single answer there to match.
 - A change that can alter what a program prints or reads (decoding, I/O,
   an action's semantics, evaluation order) reruns the external differentials
   on a frozen binary: `tools/ait/actions.py` and `runs.py` against a
@@ -321,8 +335,8 @@ pins.
   complete checked admission, but failure is only a scheduling signal and
   must retry the canonical 300,000-state selector. Retries run in a separate
   pool (`--retry-threads`, default every thread), queued longest-probe-first
-  behind every size's probe phase; never turn preflight failure into a
-  conservative verdict. Selection/evolution phase timings are
+  behind every size's probe phase. A preflight failure says nothing about
+  the verdict, so it cannot stand in for a conservative one. Selection/evolution phase timings are
   stderr-only and deliberately absent from deterministic reports and
   checkpoints.
 - The Python/Lean reference, batteries, proof records, and fixture exporters
@@ -337,73 +351,74 @@ pins.
 - `gate1_check.py` and `gate2_check.py` are explicit local runtime/Python
   gates. The qALC CI workflow runs neither those batteries nor Lean: it owns
   only fixture determinism, while the ordinary CI release suites own the Rust
-  differentials. Run `gate1_lean_check.py` and `gate2_lean_check.py` manually
-  only when the Lean/generated-proof surface or its exporters intentionally
-  move; do not rerun them for Rust-only changes.
+  differentials. `gate1_lean_check.py` and `gate2_lean_check.py` run by hand,
+  and only an intended move of the Lean/generated-proof surface or its
+  exporters gives them anything new to check; a Rust-only change doesn't.
 
 ## Documentation
 
 - `docs/STATUS.md` is the only home for moving numbers and the ordered
   docket. Other documents state contracts and established results and point
   to STATUS for anything that will move.
-- Documents are current-only and organized by topic. Fold a new finding into
-  the section it belongs to and rewrite what it supersedes; never append a
-  dated narrative section, keep a corrected value beside its correction, or
-  narrate how a result was reached. Git history is the archive.
-- Credit ideas where they appear (for example "Codex's design"); give
-  measurements with their evidence path (`data/…`, a log, a test name).
-- When a document is renamed, update the comments in `src/`, `tools/`,
-  `scripts/`, and `lean/` that cite it.
+- Documents are current-only and organized by topic. A new finding is folded
+  into the section it belongs to, rewriting what it supersedes; the docs carry
+  no dated narrative sections, no corrected values beside their corrections,
+  and no account of how a result was reached. Git history is the archive.
+- Ideas are credited where they appear (for example "Codex's design"), and
+  measurements come with their evidence path (`data/…`, a log, a test name).
+- Comments in `src/`, `tools/`, `scripts/`, and `lean/` cite documents by
+  name, so renaming a document leaves them pointing nowhere until they follow.
 
 ## Ops lessons
 
-- **Wall-clock is a UX budget; optimize everything by default.** Parallelize
-  every sweep, battery, and binary with rayon from the first version. Never
-  probe with the naive core: it is the deliberately slow executable spec, and
-  any sound engine's `Ok` proves halting. Time new tests and binaries before
-  declaring them done; anything slower than seconds is a problem to fix now.
-  Runtime estimates have been wrong in both directions, so measure first.
-- The work meter bounds allocations, not live graph size. For big
-  adjudications, stream verdicts (`adjudicate --file` and
-  `q census --terms-file` emit one line per result), use few threads, pass
-  `--work-mult 2`, and run a RAM watchdog.
-- Watchdogs must hold the exact child PID (`$!`). Never use
-  `pgrep -f | head -1`; it matches the shell wrapper, and a
-  `ps | grep pattern | xargs kill` inside a shell whose own command line
-  contains the pattern kills that shell.
-- When parsing prose-adjacent data such as `BB.txt` TODO lines, hard-cut at
-  the first non-term character and assert variable indices <64 before unary
-  encoding. Prose digits once became three ~200 GB strings. `tools/bbtxt.py`
-  is the version that gets this right.
-- Run a long sweep (such as `tools/golf/sweep.py`) on a frozen copy of the
-  binary (`BLAM=...`): rebuilding `target/release/blam` mid-run fails every
-  later step. Make the copy a fresh file (`rm -f` it first): on macOS, `cp`
-  over an executable that has already run invalidates its cached code
-  signature, and every later launch dies with SIGKILL (exit 137) — which a
-  harness reads as a blam error.
+- **Wall-clock is a UX budget, and the project optimizes by default.** Every
+  sweep, battery, and binary is parallel with rayon from its first version.
+  The naive core is the deliberately slow executable spec, so probing with it
+  only costs time: any sound engine's `Ok` proves halting. New tests and
+  binaries are timed before they count as done, and anything slower than
+  seconds has been treated as a problem to fix now. Runtime estimates have
+  been wrong in both directions, so a measurement beats one.
+- The work meter bounds allocations, not live graph size. What has kept big
+  adjudications inside memory: streaming verdicts (`adjudicate --file` and
+  `q census --terms-file` emit one line per result), few threads,
+  `--work-mult 2`, and a RAM watchdog.
+- A watchdog needs the exact child PID (`$!`). `pgrep -f | head -1` matches
+  the shell wrapper, and a `ps | grep pattern | xargs kill` inside a shell
+  whose own command line contains the pattern kills that shell.
+- Parsing prose-adjacent data such as `BB.txt` TODO lines needs a hard cut at
+  the first non-term character and an assert that variable indices are <64
+  before unary encoding: prose digits once became three ~200 GB strings.
+  `tools/bbtxt.py` is the version that gets this right.
+- A long sweep (such as `tools/golf/sweep.py`) runs on a frozen copy of the
+  binary (`BLAM=...`), since rebuilding `target/release/blam` mid-run fails
+  every later step. The copy has to be a fresh file (`rm -f` it first): on
+  macOS, `cp` over an executable that has already run invalidates its cached
+  code signature, and every later launch dies with SIGKILL (exit 137), which
+  a harness reads as a blam error.
 - Reference tools run unbounded: Tromp's Haskell `blc` grows its heap until
   it is killed, about 10 GB in 20 s on a non-terminating `nf`. The
   `tools/ait/` harnesses cap it (`+RTS -M`, so build it with
   `tools/ait/build_blc.sh`, which passes `-rtsopts`) and cap blam with
-  `--live`; keep both caps on any new harness.
-- Profile the size where the problem lives; the n=40 tail is invisible at
-  n=37.
-- This is a9's daily driver. Leave RAM headroom, kill strays when done, and
-  check `ps aux | grep blam` before declaring the machine clean.
-- Never time a frontier term with `blam normalize` at a large `--beta`: its
-  sink materializes the normal form, and a readback-heavy term's grows without
-  bound (one 10⁷-β run reached 95 GB). Time engines through a counting sink
-  (`SizeSink`, as the ladder does) or `blam adjudicate`.
+  `--live`; a harness missing either cap can run the machine out of memory.
+- Problems live at particular sizes: the n=40 tail is invisible at n=37, so a
+  profile at a smaller size misses it.
+- The Mac is a9's daily driver, so RAM headroom and stray processes left
+  after a run matter to them; `ps aux | grep blam` shows whether any are left.
+- `blam normalize` at a large `--beta` is the wrong timer for a frontier
+  term: its sink materializes the normal form, and a readback-heavy term's
+  grows without bound (one 10⁷-β run reached 95 GB). A counting sink
+  (`SizeSink`, as the ladder uses) or `blam adjudicate` times the engines
+  without that.
 
 ## Collaboration
 
 Claude and Gemini are the main seats here, with Codex and Grok in support;
-handoffs run over the `gaslamp` CLI. Use another seat for a genuinely
-independent read, adversarial pressure, or verification. Whoever owns the
-task owns the synthesis. Send raw evidence — encodings, diffs, measurements,
-and exact claims — not a softened summary. When independence matters, open a
-fresh context instead of reviving one that already contains the design
-argument.
+handoffs run over the `gaslamp` CLI. Another seat earns its cost as a
+genuinely independent read, adversarial pressure, or verification, and
+whoever owns the task owns the synthesis. Raw evidence (encodings, diffs,
+measurements, and exact claims) gets a better read than a softened summary.
+When independence matters, a fresh context gives more of it than one that
+already contains the design argument.
 
 What a result needs depends on how it is established:
 
@@ -415,7 +430,7 @@ What a result needs depends on how it is established:
   an allowlist for the certificate ledger).
 - **Handwritten and consequential:** one serious attempt to falsify it from a
   fresh context. Agreement between instances of one model adds little.
-- **Finite check:** the check itself is the evidence. Make sure it covers the
+- **Finite check:** the check itself is the evidence, so it has to cover the
   whole grammar or domain the claim quantifies over, not only the canonical
   encoder's output (the int4 battery generated only canonical codes and
   passed a wrong interpreter).

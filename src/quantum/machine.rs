@@ -32,7 +32,7 @@
 //! precedes effects, before the value's interior is normalized".
 
 use crate::blc::wire;
-use crate::quantum::{Budget, Capacity, ErrKind, Fate, Leaf, Prim, Store};
+use crate::quantum::{Budget, Capacity, Dw, ErrKind, Fate, Leaf, Prim, Store};
 
 /// Term arena node. Children are indices into the pool. `Prim` and `Handle`
 /// are closed constants — substitution-free by construction here, since the
@@ -47,21 +47,159 @@ pub enum Node {
     Handle(u32, u32),
 }
 
-/// Church booleans, pre-interned by `Pool::clear` at fixed indices.
-/// Polarity: outcome 0 → true = λx.λy.x.
+/// Pre-interned fixed slots: Church booleans, Var(1), and all 8 `Prim`s.
 const TRUE_NODE: u32 = 2;
+const VAR1_NODE: u32 = 3;
 const FALSE_NODE: u32 = 5;
+const PRIM_BASE: u32 = 6;
+const BASE_LEN: usize = 14;
+
+#[inline(always)]
+fn prim_to_u8(p: Prim) -> u8 {
+    match p {
+        Prim::New => 0,
+        Prim::H => 1,
+        Prim::T => 2,
+        Prim::Cnot => 3,
+        Prim::Meas => 4,
+        Prim::S => 5,
+        Prim::X => 6,
+        Prim::Z => 7,
+    }
+}
+
+#[inline(always)]
+fn prim_from_u8(b: u8) -> Prim {
+    match b {
+        0 => Prim::New,
+        1 => Prim::H,
+        2 => Prim::T,
+        3 => Prim::Cnot,
+        4 => Prim::Meas,
+        5 => Prim::S,
+        6 => Prim::X,
+        _ => Prim::Z,
+    }
+}
+
+#[inline(always)]
+fn prim_slot(p: Prim) -> u32 {
+    PRIM_BASE + u32::from(prim_to_u8(p))
+}
+
+/// Compact 8-byte internal representation of a qBLC [`Pool`] node.
+///
+/// Layout (top 3 bits):
+/// - `000`: `App(f: 30b, a: 30b)` (generic application)
+/// - `001`: `AppLam(f: 30b, a: 30b)` (syntactic β-redex where `f` is a `Lam`)
+/// - `010`: `Handle(q: 30b, e: 30b)`
+/// - `100`: `Lam(b: 32b)`
+/// - `110`: `Var(n: 32b)`
+/// - `111`: `Prim(u8)`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedNode(u64);
+
+const _: () = assert!(std::mem::size_of::<PackedNode>() == 8);
+
+impl PackedNode {
+    const TAG_APP: u64 = 0;
+    const TAG_APP_LAM: u64 = 1;
+    const TAG_HANDLE: u64 = 2;
+    const TAG_LAM: u64 = 4;
+    const TAG_VAR: u64 = 6;
+    const TAG_PRIM: u64 = 7;
+    const MASK30: u64 = (1u64 << 30) - 1;
+
+    #[inline(always)]
+    fn tag(self) -> u64 {
+        self.0 >> 61
+    }
+
+    #[inline(always)]
+    fn app(f: u32, a: u32) -> Self {
+        debug_assert!(f < (1 << 30) && a < (1 << 30));
+        Self((Self::TAG_APP << 61) | (u64::from(f) << 30) | u64::from(a))
+    }
+
+    #[inline(always)]
+    fn app_lam(f: u32, a: u32) -> Self {
+        debug_assert!(f < (1 << 30) && a < (1 << 30));
+        Self((Self::TAG_APP_LAM << 61) | (u64::from(f) << 30) | u64::from(a))
+    }
+
+    #[inline(always)]
+    fn handle(q: u32, e: u32) -> Self {
+        debug_assert!(q < (1 << 30) && e < (1 << 30));
+        Self((Self::TAG_HANDLE << 61) | (u64::from(q) << 30) | u64::from(e))
+    }
+
+    #[inline(always)]
+    fn lam(b: u32) -> Self {
+        Self((Self::TAG_LAM << 61) | u64::from(b))
+    }
+
+    #[inline(always)]
+    fn var(n: u32) -> Self {
+        Self((Self::TAG_VAR << 61) | u64::from(n))
+    }
+
+    #[inline(always)]
+    fn prim(p: Prim) -> Self {
+        Self((Self::TAG_PRIM << 61) | u64::from(prim_to_u8(p)))
+    }
+
+    #[inline(always)]
+    fn is_lam(self) -> bool {
+        self.tag() == Self::TAG_LAM
+    }
+
+    #[inline(always)]
+    fn is_var(self) -> bool {
+        self.tag() == Self::TAG_VAR
+    }
+
+    #[inline(always)]
+    fn app_parts(self) -> (u32, u32) {
+        (
+            ((self.0 >> 30) & Self::MASK30) as u32,
+            (self.0 & Self::MASK30) as u32,
+        )
+    }
+
+    #[inline(always)]
+    fn lam_body(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    fn var_idx(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    fn unpack(self) -> Node {
+        match self.tag() {
+            Self::TAG_APP | Self::TAG_APP_LAM => {
+                let (f, a) = self.app_parts();
+                Node::App(f, a)
+            }
+            Self::TAG_HANDLE => {
+                let (q, e) = self.app_parts();
+                Node::Handle(q, e)
+            }
+            Self::TAG_LAM => Node::Lam(self.0 as u32),
+            Self::TAG_VAR => Node::Var(self.0 as u32),
+            _ => Node::Prim(prim_from_u8(self.0 as u8)),
+        }
+    }
+}
 
 /// Flat term storage. Reset per program; runtime results (handles, cnot
 /// pairs) are appended during evaluation, so the pool is append-only within
 /// a run and forked branches share it.
 #[derive(Debug)]
 pub struct Pool {
-    nodes: Vec<Node>,
-    /// `decode_u64`'s build stack. Every closed non-variable term pushes at
-    /// least one pending constructor, so keeping this allocation beside the
-    /// arena removes one malloc/free pair from every census program. It is
-    /// scratch only and deliberately survives [`Pool::clear`].
+    nodes: Vec<PackedNode>,
     dwork: Vec<wire::Pending<u32>>,
 }
 
@@ -93,7 +231,7 @@ impl wire::Build for Pool {
 impl Pool {
     pub fn new() -> Pool {
         let mut p = Pool {
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(64),
             dwork: Vec::new(),
         };
         p.clear();
@@ -104,40 +242,151 @@ impl Pool {
     /// an out-of-range id is a caller bug and panics.
     #[inline]
     pub fn node(&self, id: u32) -> Node {
-        self.nodes[id as usize]
+        self.nodes[id as usize].unpack()
     }
 
-    /// Empty the arena for the next program — the symmetric verb with
-    /// [`crate::classical::machine::Pool::clear`], with a different
-    /// residue: this arena is never empty afterwards, because the Church
-    /// booleans `TRUE_NODE`/`FALSE_NODE` are re-interned at their fixed
-    /// indices as part of clearing. A `Pool` without them is not a usable
-    /// qBLC arena, which is also why `Default` goes through `new`.
+    /// Empty the arena for the next program, keeping the fixed pre-interned
+    /// Church booleans and primitive constants in slots `0..14`.
     pub fn clear(&mut self) {
+        if self.nodes.len() >= BASE_LEN {
+            self.nodes.truncate(BASE_LEN);
+            return;
+        }
         self.nodes.clear();
-        self.nodes.push(Node::Var(2)); // 0
-        self.nodes.push(Node::Lam(0)); // 1
-        self.nodes.push(Node::Lam(1)); // 2 = TRUE  (λx.λy.x)
-        self.nodes.push(Node::Var(1)); // 3
-        self.nodes.push(Node::Lam(3)); // 4
-        self.nodes.push(Node::Lam(4)); // 5 = FALSE (λx.λy.y)
+        self.nodes.push(PackedNode::var(2)); // 0
+        self.nodes.push(PackedNode::lam(0)); // 1
+        self.nodes.push(PackedNode::lam(1)); // 2 = TRUE  (λx.λy.x)
+        self.nodes.push(PackedNode::var(1)); // 3 = Var(1)
+        self.nodes.push(PackedNode::lam(3)); // 4
+        self.nodes.push(PackedNode::lam(4)); // 5 = FALSE (λx.λy.y)
+        self.nodes.push(PackedNode::prim(Prim::New)); // 6
+        self.nodes.push(PackedNode::prim(Prim::H)); // 7
+        self.nodes.push(PackedNode::prim(Prim::T)); // 8
+        self.nodes.push(PackedNode::prim(Prim::Cnot)); // 9
+        self.nodes.push(PackedNode::prim(Prim::Meas)); // 10
+        self.nodes.push(PackedNode::prim(Prim::S)); // 11
+        self.nodes.push(PackedNode::prim(Prim::X)); // 12
+        self.nodes.push(PackedNode::prim(Prim::Z)); // 13
     }
 
-    pub fn push(&mut self, n: Node) -> u32 {
+    #[inline(always)]
+    fn push_packed(&mut self, n: PackedNode) -> u32 {
+        let id = self.nodes.len() as u32;
         self.nodes.push(n);
-        (self.nodes.len() - 1) as u32
+        id
     }
 
-    /// Decode one BLC term off a packed (bits, length) pair — the one
-    /// wire-grammar decoder in [`wire`], no string round-trip.
+    #[inline]
+    pub fn push(&mut self, n: Node) -> u32 {
+        let pn = match n {
+            Node::Var(v) => PackedNode::var(v),
+            Node::Lam(b) => PackedNode::lam(b),
+            Node::App(f, a) => {
+                if self.nodes[f as usize].is_lam() {
+                    PackedNode::app_lam(f, a)
+                } else {
+                    PackedNode::app(f, a)
+                }
+            }
+            Node::Prim(p) => PackedNode::prim(p),
+            Node::Handle(q, e) => PackedNode::handle(q, e),
+        };
+        self.push_packed(pn)
+    }
+
+    /// Decode one BLC term off a packed (bits, length) pair using a fast
+    /// stack-allocated decoder writing directly into reserved spare capacity.
+    #[inline]
     pub fn decode_u64(&mut self, enc: u64, len: u8) -> Option<u32> {
-        let mut bits = wire::Packed::new(enc, len);
-        // Take/restore rather than borrowing both fields through `self`, and
-        // restore after an early-EOF `None` exactly like the classical pool.
-        let mut work = std::mem::take(&mut self.dwork);
-        let root = wire::decode(&mut bits, &mut work, self);
-        self.dwork = work;
-        root
+        if len == 0 || len > 64 {
+            return None;
+        }
+        if self.nodes.len() > (1 << 30) - 32 {
+            let mut bits = wire::Packed::new(enc, len);
+            let mut work = std::mem::take(&mut self.dwork);
+            let root = wire::decode(&mut bits, &mut work, self);
+            self.dwork = work;
+            return root;
+        }
+        const W_TAG: u32 = 1 << 30;
+        const W_LAM: u32 = W_TAG;
+        const W_APP0: u32 = W_TAG | 1;
+        const LAM_BIT: u32 = 1 << 31;
+        const IDX_MASK: u32 = (1 << 30) - 1;
+        let mut work = [std::mem::MaybeUninit::<u32>::uninit(); 32];
+        let mut sp = 0usize;
+        let mut left = len as u32;
+        let mut bits = if len == 64 { enc } else { enc << (64 - len) };
+        self.nodes.reserve(32);
+        let base = self.nodes.len();
+        let spare = self.nodes.spare_capacity_mut();
+        let mut out = 0usize;
+
+        loop {
+            if left == 0 {
+                return None;
+            }
+            if (bits as i64) < 0 {
+                let n = bits.leading_ones();
+                if n >= left {
+                    return None;
+                }
+                let consumed = n + 1;
+                bits = if consumed == 64 { 0 } else { bits << consumed };
+                left -= consumed;
+                let mut done = (base + out) as u32;
+                let mut done_is_lam = false;
+                spare[out].write(PackedNode::var(n));
+                out += 1;
+                loop {
+                    if sp == 0 {
+                        // SAFETY: `spare[..out]` was initialized and `out <= 32 <= spare.len()`.
+                        unsafe {
+                            self.nodes.set_len(base + out);
+                        }
+                        return Some(done);
+                    }
+                    sp -= 1;
+                    // SAFETY: `work[sp]` was written before `sp` was incremented.
+                    let top = unsafe { work[sp].assume_init() };
+                    if (top & W_TAG) != 0 {
+                        if top == W_LAM {
+                            let id = (base + out) as u32;
+                            spare[out].write(PackedNode::lam(done));
+                            out += 1;
+                            done = id;
+                            done_is_lam = true;
+                        } else {
+                            work[sp].write(if done_is_lam { done | LAM_BIT } else { done });
+                            sp += 1;
+                            break;
+                        }
+                    } else {
+                        let is_lam = (top & LAM_BIT) != 0;
+                        let f = top & IDX_MASK;
+                        let pn = if is_lam {
+                            PackedNode::app_lam(f, done)
+                        } else {
+                            PackedNode::app(f, done)
+                        };
+                        let id = (base + out) as u32;
+                        spare[out].write(pn);
+                        out += 1;
+                        done = id;
+                        done_is_lam = false;
+                    }
+                }
+            } else {
+                if left < 2 {
+                    return None;
+                }
+                let is_app = (bits & (1u64 << 62)) != 0;
+                bits <<= 2;
+                left -= 2;
+                work[sp].write(if is_app { W_APP0 } else { W_LAM });
+                sp += 1;
+            }
+        }
     }
 
     /// Import a tree-side term (tests).
@@ -158,12 +407,12 @@ impl Pool {
     }
 
     /// Apply a program to its signature primitives in order (any length;
-    /// the canonical universe is the frozen five).
+    /// the canonical universe is the frozen five). Reuses pre-interned `Prim`
+    /// slots `6..14`.
     pub fn apply_signature(&mut self, root: u32, order: &[Prim]) -> u32 {
         let mut r = root;
         for &p in order {
-            let pn = self.push(Node::Prim(p));
-            r = self.push(Node::App(r, pn));
+            r = self.push_packed(PackedNode::app(r, prim_slot(p)));
         }
         r
     }
@@ -180,42 +429,75 @@ impl Pool {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Val {
-    /// Unevaluated closure: (term, env). Call-by-name, no memoization —
-    /// recipes duplicate, matching the reference's substitution semantics exactly.
-    Clo(u32, u32),
-    /// Bound by an unapplied binder in the normal form: rigid.
-    Rigid,
-    /// A walked var→var chain: `(final cell, hops)`. A closure whose term
-    /// is a bare `Var` is pure indirection, and every β of a divergent
-    /// `Ω`-shaped program binds one more such alias, so forcing the k-th
-    /// costs k transitions and a β-4096 Unknown spends ~8.4M transitions
-    /// on hops. Cells are immutable (the arena is append-only and shared
-    /// by every branch of the run) and each hop lands on a strictly older
-    /// cell, so a cell's chain — and the first non-alias cell it resolves
-    /// to — is a pure function of the cell. The first walk rewrites each
-    /// cell on the chain to jump to that final cell and charge the hops it
-    /// skipped, exactly as the classical machine's `HOP_TAG` does:
-    /// transition counts, `max_trans`, and every leaf are unchanged.
-    Hop(u32, u32),
-}
+/// Compact 8-byte continuation frame (replacing 12-byte enum).
+///
+/// Encoding uses bits 63 and 31 (free because node/env indices are < 2^31):
+/// - `(b63=0, b31=0)`: `Arg(term: 31b, env: 31b)`
+/// - `(b63=0, b31=1)`: `Norm(term: 31b, env: 31b)`
+/// - `(b63=1, b31=0)`: `Cnot1(term: 31b, env: 31b)`
+/// - `(b63=1, b31=1)`:
+///   - `u64::MAX`: `Skip`
+///   - `b30=0`: `Prim1(p)` in low 8 bits
+///   - `b30=1`: `Cnot2(q1: bits 29..0, e1: bits 62..32)`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame(u64);
 
-#[derive(Clone, Copy, Debug)]
-enum Frame {
-    /// Pending application argument (eval phase).
-    Arg(u32, u32),
-    /// Spine argument awaiting its own normalization (readback phase).
-    Norm(u32, u32),
-    /// h/t/meas waiting for its argument's WHNF.
-    Prim1(Prim),
-    /// cnot waiting for argument 1's WHNF; holds argument 2's closure.
-    Cnot1(u32, u32),
-    /// cnot waiting for argument 2's WHNF; holds (q1, e1) unconsumed —
-    /// epochs are only checked and bumped when the full redex assembles.
-    Cnot2(u32, u32),
-    /// Neutralized primitive frame (readback no-op).
-    Skip,
+const _: () = assert!(std::mem::size_of::<Frame>() == 8);
+
+impl Frame {
+    const B31: u64 = 1u64 << 31;
+    const B63: u64 = 1u64 << 63;
+    const B30: u64 = 1u64 << 30;
+    const MASK31: u64 = (1u64 << 31) - 1;
+    const MASK30: u64 = (1u64 << 30) - 1;
+    const SKIP: Frame = Frame(u64::MAX);
+
+    #[inline(always)]
+    fn arg(t: u32, e: u32) -> Self {
+        debug_assert!(t < (1 << 31) && e < (1 << 31));
+        Frame((u64::from(e) << 32) | u64::from(t))
+    }
+
+    #[inline(always)]
+    fn cnot1(t: u32, e: u32) -> Self {
+        debug_assert!(t < (1 << 31) && e < (1 << 31));
+        Frame(Self::B63 | (u64::from(e) << 32) | u64::from(t))
+    }
+
+    #[inline(always)]
+    fn prim1(p: Prim) -> Self {
+        Frame(Self::B63 | Self::B31 | u64::from(prim_to_u8(p)))
+    }
+
+    #[inline(always)]
+    fn cnot2(q1: u32, e1: u32) -> Self {
+        debug_assert!(q1 < (1 << 30) && e1 < (1 << 31));
+        Frame(Self::B63 | Self::B31 | Self::B30 | (u64::from(e1) << 32) | u64::from(q1))
+    }
+
+    #[inline(always)]
+    fn is_arg(self) -> bool {
+        (self.0 & (Self::B63 | Self::B31)) == 0
+    }
+
+    #[inline(always)]
+    fn is_norm(self) -> bool {
+        (self.0 & (Self::B63 | Self::B31)) == Self::B31
+    }
+
+    #[inline(always)]
+    fn is_wait(self) -> bool {
+        // Prim1, Cnot1, or Cnot2 (all have B63 set, and != SKIP).
+        (self.0 & Self::B63) != 0 && self != Self::SKIP
+    }
+
+    #[inline(always)]
+    fn pair(self) -> (u32, u32) {
+        (
+            (self.0 & Self::MASK31) as u32,
+            ((self.0 >> 32) & Self::MASK31) as u32,
+        )
+    }
 }
 
 /// Charge `hops` skipped transitions ([`Val::Hop`]) to a branch at
@@ -235,7 +517,14 @@ fn hop_charge(trans: u64, hops: u64, cap: u64) -> Result<u64, u64> {
     }
 }
 
-const NIL: u32 = u32::MAX;
+/// Marks a rigid binding in an env cell's first word (`(RIGID_TAG, 0)`).
+const RIGID_TAG: u32 = 1 << 31;
+/// Marks a compressed var→var chain in an env cell's second word:
+/// `(final_cell, hops | HOP_TAG)`.
+const HOP_TAG: u32 = 1 << 31;
+/// Empty environment sentinel; bit 31 is clear so a closure's env word never
+/// aliases [`HOP_TAG`].
+const NIL: u32 = 0x7FFF_FFFF;
 
 /// A suspended branch: everything not shared. The env arena and node pool
 /// are shared (append-only within a program run).
@@ -249,23 +538,475 @@ struct Branch {
     trans: u64,
 }
 
+/// Unified 12-byte environment cell: closure `(term, env)`, rigid binder
+/// `(RIGID_TAG, 0)`, or compressed hop `(fin, hops | HOP_TAG)`, alongside
+/// its enclosing `parent` cell index.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct EnvCell {
+    w0: u32,
+    w1: u32,
+    parent: u32,
+}
+
+/// Action returned by the outlined `#[cold]` quantum primitive/handle handlers.
+enum StepAction {
+    /// Continue evaluating node `t` in environment `env` (refresh `nodes` slice).
+    Continue(u32, u32),
+    /// Head is stuck/normal-form; convert spine (if `convert`) and enter readback.
+    Readback { convert: bool },
+    /// Branch terminated with `Option<Fate>` (`None` = Halt, `Some(f)` = error/cap/unknown).
+    End(Option<Fate>),
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compress_chain(
+    nodes: &[PackedNode],
+    envs: &mut [EnvCell],
+    chain: &mut Vec<u32>,
+    e: u32,
+    n: u32,
+    nw0: u32,
+    nw1: u32,
+    trans: u64,
+    trans_cap: u64,
+) -> Result<(u32, u32, u64), u64> {
+    chain.clear();
+    chain.push(e);
+    hop_charge(trans, 1, trans_cap)?;
+    let (mut c, mut cw0, mut cw1) = (n, nw0, nw1);
+    let (fin, tail) = loop {
+        chain.push(c);
+        hop_charge(trans, chain.len() as u64, trans_cap)?;
+        let j = nodes[cw0 as usize].var_idx();
+        let mut next = cw1;
+        if j > 1 {
+            for _ in 1..j {
+                next = envs[next as usize].parent;
+            }
+        }
+        let nc = envs[next as usize];
+        if nc.w1 & HOP_TAG != 0 {
+            break (nc.w0, nc.w1 & !HOP_TAG);
+        }
+        if nc.w0 & RIGID_TAG == 0 && nodes[nc.w0 as usize].is_var() {
+            (c, cw0, cw1) = (next, nc.w0, nc.w1);
+            continue;
+        }
+        break (next, 0);
+    };
+    let m = chain.len() as u32;
+    for (k, &ck) in chain.iter().enumerate() {
+        let d = m - k as u32 + tail;
+        debug_assert!(d & HOP_TAG == 0 && fin < ck);
+        let cell = &mut envs[ck as usize];
+        cell.w0 = fin;
+        cell.w1 = d | HOP_TAG;
+    }
+    let hops = m + tail;
+    let nt = hop_charge(trans, u64::from(hops), trans_cap)?;
+    let fc = envs[fin as usize];
+    Ok((fc.w0, fc.w1, nt))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn step_prim(
+    p: Prim,
+    pool: &mut Pool,
+    stack: &mut Vec<Frame>,
+    store: &mut Store,
+    mut store_dirty: bool,
+    mut contr: u64,
+    budget: &Budget,
+) -> (StepAction, u64, bool) {
+    let slen = stack.len();
+    let act = if p == Prim::Cnot {
+        if slen >= 2 && stack[slen - 1].is_arg() && stack[slen - 2].is_arg() {
+            let a1 = stack.pop().unwrap().pair();
+            let a2 = stack.pop().unwrap().pair();
+            stack.push(Frame::cnot1(a2.0, a2.1));
+            StepAction::Continue(a1.0, a1.1)
+        } else {
+            let nargs = usize::from(slen >= 1 && stack[slen - 1].is_arg());
+            if slen > nargs && stack[slen - 1 - nargs].is_wait() {
+                StepAction::End(Some(Fate::Err(ErrKind::Species)))
+            } else {
+                StepAction::Readback { convert: true }
+            }
+        }
+    } else if slen >= 1 && stack[slen - 1].is_arg() {
+        if p == Prim::New {
+            stack.pop();
+            if !store_dirty {
+                store.reset();
+                store_dirty = true;
+            }
+            match store.alloc(budget.max_qubits) {
+                Ok(q) => {
+                    let h = pool.push_packed(PackedNode::handle(q, 0));
+                    contr += 1;
+                    if contr >= budget.beta {
+                        StepAction::End(Some(Fate::Unknown))
+                    } else {
+                        StepAction::Continue(h, NIL)
+                    }
+                }
+                Err(c) => StepAction::End(Some(Fate::Capacity(c))),
+            }
+        } else {
+            let (at, ae) = stack.pop().unwrap().pair();
+            stack.push(Frame::prim1(p));
+            StepAction::Continue(at, ae)
+        }
+    } else if slen >= 1 && stack[slen - 1].is_wait() {
+        StepAction::End(Some(Fate::Err(ErrKind::Species)))
+    } else {
+        StepAction::Readback { convert: true }
+    };
+    (act, contr, store_dirty)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn step_handle(
+    q: u32,
+    e: u32,
+    pool: &mut Pool,
+    stack: &mut Vec<Frame>,
+    store: &mut Store,
+    work: &mut Vec<Branch>,
+    mut branches: usize,
+    mut contr: u64,
+    trans: u64,
+    budget: &Budget,
+) -> (StepAction, u64, usize) {
+    let act = match stack.last().copied() {
+        Some(fr) if fr.is_arg() => StepAction::End(Some(Fate::Err(ErrKind::HandleApplied))),
+        Some(fr)
+            if (fr.0 & (Frame::B63 | Frame::B31 | Frame::B30)) == (Frame::B63 | Frame::B31)
+                && fr != Frame::SKIP =>
+        {
+            stack.pop();
+            let p = prim_from_u8(fr.0 as u8);
+            if p != Prim::Meas {
+                match store.consume(q, e) {
+                    Ok(()) => match store.apply_gate1(p, q) {
+                        Ok(()) => {
+                            let h = pool.push_packed(PackedNode::handle(q, e + 1));
+                            contr += 1;
+                            if contr >= budget.beta {
+                                StepAction::End(Some(Fate::Unknown))
+                            } else {
+                                StepAction::Continue(h, NIL)
+                            }
+                        }
+                        Err(c) => StepAction::End(Some(Fate::Capacity(c))),
+                    },
+                    Err(k) => StepAction::End(Some(Fate::Err(k))),
+                }
+            } else {
+                match store.peek(q, e) {
+                    Ok(()) => {
+                        branches += 1;
+                        if branches > budget.max_branches {
+                            StepAction::End(Some(Fate::Capacity(Capacity::Branches)))
+                        } else {
+                            let s1 = store.split_measure(q);
+                            work.push(Branch {
+                                t: FALSE_NODE,
+                                env: NIL,
+                                stack: stack.clone(),
+                                store: s1,
+                                contr,
+                                trans,
+                            });
+                            StepAction::Continue(TRUE_NODE, NIL)
+                        }
+                    }
+                    Err(k) => StepAction::End(Some(Fate::Err(k))),
+                }
+            }
+        }
+        Some(fr) if (fr.0 & (Frame::B63 | Frame::B31)) == Frame::B63 => {
+            stack.pop();
+            let (a2t, a2e) = fr.pair();
+            stack.push(Frame::cnot2(q, e));
+            StepAction::Continue(a2t, a2e)
+        }
+        Some(fr) if fr != Frame::SKIP && (fr.0 & Frame::B63) != 0 => {
+            stack.pop();
+            let q1 = (fr.0 & Frame::MASK30) as u32;
+            let e1 = ((fr.0 >> 32) & Frame::MASK31) as u32;
+            if let Err(k) = store.peek(q1, e1) {
+                StepAction::End(Some(Fate::Err(k)))
+            } else if let Err(k) = store.peek(q, e) {
+                StepAction::End(Some(Fate::Err(k)))
+            } else if q1 == q {
+                StepAction::End(Some(Fate::Err(ErrKind::SameQubit)))
+            } else {
+                store.consume(q1, e1).expect("peeked");
+                store.consume(q, e).expect("peeked");
+                store.apply_cnot(q1, q);
+                let h1 = pool.push_packed(PackedNode::handle(q1, e1 + 1));
+                let h2 = pool.push_packed(PackedNode::handle(q, e + 1));
+                let a1 = pool.push_packed(PackedNode::app(VAR1_NODE, h1));
+                let a2 = pool.push_packed(PackedNode::app(a1, h2));
+                let lam = pool.push_packed(PackedNode::lam(a2));
+                contr += 1;
+                if contr >= budget.beta {
+                    StepAction::End(Some(Fate::Unknown))
+                } else {
+                    StepAction::Continue(lam, NIL)
+                }
+            }
+        }
+        _ => StepAction::Readback { convert: false },
+    };
+    (act, contr, branches)
+}
+
+/// Three-way result of inspecting a left-to-right BLC bit prefix for immediate
+/// head-spine errors under `p sig_0 ... sig_{k-1}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixVerdict {
+    /// Every closed program starting with this prefix fails immediately with
+    /// `(err, steps, max_trans)` on a single unit-mass leaf.
+    Decided(ErrKind, u64, u64),
+    /// The prefix is still on a decidable head spine and needs more bits.
+    NeedMoreBits,
+    /// The prefix cannot be decided by prefix rules (rigid head, unknown arg,
+    /// live handle, or budget boundary); fall back to full evaluation.
+    Unprunable,
+}
+
+/// Inspect a left-to-right LSB-aligned BLC bit prefix `(bits_lsb, prefix_len)`
+/// for immediate head-spine errors when applied to `order` under `budget`.
+///
+/// Exact on fate, `steps` (contractions), and `max_trans` (transitions): every
+/// `Decided` verdict is bit-identical to running `Machine::run_into_impl`.
+pub fn check_prefix(
+    bits_lsb: u64,
+    prefix_len: u8,
+    order: &[Prim],
+    budget: &Budget,
+) -> PrefixVerdict {
+    const ENV_RIGID: u8 = 0xFE;
+    const ENV_UNK: u8 = 0xFF;
+
+    let k = order.len();
+    if k > 32 || budget.beta == 0 || budget.trans <= k as u64 {
+        return PrefixVerdict::Unprunable;
+    }
+    if prefix_len == 0 {
+        return PrefixVerdict::NeedMoreBits;
+    }
+    let mut b = if prefix_len == 64 {
+        bits_lsb
+    } else {
+        bits_lsb << (64 - prefix_len)
+    };
+    let mut rem = u32::from(prefix_len);
+    let mut env = [0u8; 32];
+    let mut env_len = 0usize;
+    let mut sig_idx = 0usize;
+    let mut local_apps = 0usize;
+    let mut outer_unk = 0usize;
+    let mut in_wait = false;
+    let mut trans = k as u64;
+    let mut contr = 0u64;
+
+    loop {
+        if rem == 0 {
+            return PrefixVerdict::NeedMoreBits;
+        }
+        if (b as i64) >= 0 {
+            if rem < 2 {
+                return PrefixVerdict::NeedMoreBits;
+            }
+            let is_app = (b & (1u64 << 62)) != 0;
+            b <<= 2;
+            rem -= 2;
+            trans += 1;
+            if trans > budget.trans {
+                return PrefixVerdict::Unprunable;
+            }
+            if is_app {
+                local_apps += 1;
+            } else if local_apps > 0 {
+                local_apps -= 1;
+                outer_unk += local_apps;
+                local_apps = 0;
+                contr += 1;
+                if contr >= budget.beta || env_len >= 32 {
+                    return PrefixVerdict::Unprunable;
+                }
+                env[env_len] = ENV_UNK;
+                env_len += 1;
+            } else if outer_unk > 0 {
+                outer_unk -= 1;
+                contr += 1;
+                if contr >= budget.beta || env_len >= 32 {
+                    return PrefixVerdict::Unprunable;
+                }
+                env[env_len] = ENV_UNK;
+                env_len += 1;
+            } else if in_wait {
+                return PrefixVerdict::Decided(ErrKind::Species, contr, trans);
+            } else if sig_idx < k {
+                let p_idx = sig_idx as u8;
+                sig_idx += 1;
+                contr += 1;
+                if contr >= budget.beta || env_len >= 32 {
+                    return PrefixVerdict::Unprunable;
+                }
+                env[env_len] = p_idx;
+                env_len += 1;
+            } else {
+                if env_len >= 32 {
+                    return PrefixVerdict::Unprunable;
+                }
+                env[env_len] = ENV_RIGID;
+                env_len += 1;
+            }
+        } else {
+            let i = b.leading_ones() as usize;
+            if i >= rem as usize {
+                return PrefixVerdict::NeedMoreBits;
+            }
+            let shift = (i + 1) as u32;
+            b = if shift >= 64 { 0 } else { b << shift };
+            rem -= shift;
+            trans += 1;
+            if trans > budget.trans {
+                return PrefixVerdict::Unprunable;
+            }
+            if i == 0 || i > env_len {
+                return PrefixVerdict::Unprunable;
+            }
+            let binding = env[env_len - i];
+            if binding >= k as u8 {
+                return PrefixVerdict::Unprunable;
+            }
+            let p = order[binding as usize];
+            trans += 1;
+            if trans > budget.trans {
+                return PrefixVerdict::Unprunable;
+            }
+            let args_above_wait = local_apps + outer_unk + if in_wait { 0 } else { k - sig_idx };
+            if p == Prim::New {
+                if args_above_wait >= 2 {
+                    if budget.max_qubits < 1 {
+                        return PrefixVerdict::Unprunable;
+                    }
+                    contr += 1;
+                    if contr >= budget.beta {
+                        return PrefixVerdict::Unprunable;
+                    }
+                    trans += 1;
+                    if trans > budget.trans {
+                        return PrefixVerdict::Unprunable;
+                    }
+                    return PrefixVerdict::Decided(ErrKind::HandleApplied, contr, trans);
+                } else if args_above_wait == 0 && in_wait {
+                    return PrefixVerdict::Decided(ErrKind::Species, contr, trans);
+                } else {
+                    return PrefixVerdict::Unprunable;
+                }
+            } else if p == Prim::Cnot {
+                if args_above_wait >= 2 {
+                    if local_apps >= 1 {
+                        in_wait = true;
+                        local_apps = 0;
+                        outer_unk = 0;
+                    } else if outer_unk == 0 && !in_wait {
+                        // First arg is the next signature primitive on the stack.
+                        trans += 1;
+                        if trans > budget.trans {
+                            return PrefixVerdict::Unprunable;
+                        }
+                        return PrefixVerdict::Decided(ErrKind::Species, contr, trans);
+                    } else {
+                        return PrefixVerdict::Unprunable;
+                    }
+                } else if in_wait {
+                    return PrefixVerdict::Decided(ErrKind::Species, contr, trans);
+                } else {
+                    return PrefixVerdict::Unprunable;
+                }
+            } else if args_above_wait >= 1 {
+                if local_apps >= 1 {
+                    in_wait = true;
+                    local_apps = 0;
+                    outer_unk = 0;
+                } else if outer_unk == 0 && !in_wait {
+                    // First arg is the next signature primitive on the stack.
+                    trans += 1;
+                    if trans > budget.trans {
+                        return PrefixVerdict::Unprunable;
+                    }
+                    return PrefixVerdict::Decided(ErrKind::Species, contr, trans);
+                } else {
+                    return PrefixVerdict::Unprunable;
+                }
+            } else if in_wait {
+                return PrefixVerdict::Decided(ErrKind::Species, contr, trans);
+            } else {
+                return PrefixVerdict::Unprunable;
+            }
+        }
+    }
+}
+
 /// The machine. Reused across programs; arenas reset per `run`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Machine {
-    envs: Vec<(Val, u32)>,
+    /// Unified 12-byte env cells: `(w0, w1, parent)` in one arena.
+    envs: Vec<EnvCell>,
     stack: Vec<Frame>,
     work: Vec<Branch>,
-    /// Scratch for the var→var chain being compressed ([`Val::Hop`]).
+    /// Scratch for the var→var chain being compressed ([`HOP_TAG`]).
     chain: Vec<u32>,
-    /// Max transitions consumed by any branch path of the most recent run
-    /// (telemetry: measures real trans/β headroom so sweep caps are set
-    /// from data, not the blanket heuristic).
-    ///
-    /// MAX, not last: the transition cap binds per BRANCH, so the figure
-    /// that decides headroom is the worst branch of the run — where the
-    /// classical `Machine::last_trans` is a single linear reduction's own
-    /// total and needs no aggregation.
+    /// Reusable store buffer for quantum branches (untouched on purely classical runs).
+    store_buf: Store,
+    /// Max transitions consumed by any branch path of the most recent run.
     pub max_trans: u64,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self {
+            envs: Vec::new(),
+            stack: Vec::new(),
+            work: Vec::new(),
+            chain: Vec::new(),
+            store_buf: Store::new(),
+            max_trans: 0,
+        }
+    }
+}
+
+#[inline]
+fn convert_run(stack: &mut [Frame]) {
+    for f in stack.iter_mut().rev() {
+        let bits = f.0;
+        if (bits & (Frame::B63 | Frame::B31)) == 0 {
+            // Arg(a, e) -> Norm(a, e)
+            f.0 = bits | Frame::B31;
+        } else if (bits & (Frame::B63 | Frame::B31)) == Frame::B63 {
+            // Cnot1(a, e) -> Norm(a, e)
+            f.0 = (bits & !Frame::B63) | Frame::B31;
+        } else if *f == Frame::SKIP || f.is_norm() {
+            break;
+        } else {
+            // Prim1 or Cnot2 -> Skip
+            *f = Frame::SKIP;
+        }
+    }
 }
 
 impl Machine {
@@ -273,36 +1014,6 @@ impl Machine {
         Self::default()
     }
 
-    fn push_env(&mut self, v: Val, parent: u32) -> u32 {
-        self.envs.push((v, parent));
-        (self.envs.len() - 1) as u32
-    }
-
-    /// Convert the contiguous top run of spine-context frames after a rigid
-    /// (or neutral-prim-head) arrival: pending Args become normalization
-    /// jobs, pending primitive frames neutralize — a Cnot1's held second
-    /// argument still needs normalizing (it is a spine argument of the now-
-    /// neutral application), a Cnot2's held handle stays unconsumed in the
-    /// normal form.
-    fn convert_run(&mut self) {
-        for f in self.stack.iter_mut().rev() {
-            match *f {
-                Frame::Arg(a, e) => *f = Frame::Norm(a, e),
-                Frame::Cnot1(a, e) => *f = Frame::Norm(a, e),
-                Frame::Prim1(_) | Frame::Cnot2(..) => *f = Frame::Skip,
-                Frame::Norm(..) | Frame::Skip => break,
-            }
-        }
-    }
-
-    /// Run one root term to its truncated branch tree, appending leaves.
-    /// Leaf order matches the reference evaluator exactly (outcome-0 first, depth-first).
-    ///
-    /// # Panics
-    ///
-    /// On a degenerate budget — see [`Budget::validate`], which both
-    /// engines call and which spells out why zero is outside the contract
-    /// rather than a tighter one.
     pub fn run_into(
         &mut self,
         pool: &mut Pool,
@@ -310,418 +1021,393 @@ impl Machine {
         budget: &Budget,
         leaves: &mut Vec<Leaf>,
     ) {
-        self.run_into_impl::<true>(pool, root, budget, leaves);
+        self.envs.clear();
+        self.stack.clear();
+        if budget.trans <= 4096 {
+            self.run_into_impl::<false>(pool, root, NIL, 0, 0, budget, leaves);
+        } else {
+            self.run_into_impl::<true>(pool, root, NIL, 0, 0, budget, leaves);
+        }
     }
 
-    /// [`Machine::run_into`], with var→var hop compression ([`Val::Hop`])
+    /// [`Machine::run_into`], with var→var hop compression ([`HOP_TAG`])
     /// switchable so the tests can hold the compressed machine to the
     /// uncompressed one transition for transition.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn run_into_impl<const HOPS: bool>(
         &mut self,
         pool: &mut Pool,
         root: u32,
+        init_env: u32,
+        init_contr: u64,
+        init_trans: u64,
         budget: &Budget,
         leaves: &mut Vec<Leaf>,
     ) {
         budget.validate().expect("degenerate budget");
-        // TRUE_NODE/FALSE_NODE are positional: they name the fixed slots
-        // [`Pool::clear`] pushes. A pool that skipped clearing would
-        // silently return the wrong Church boolean at every measurement.
         debug_assert!(matches!(pool.node(TRUE_NODE), Node::Lam(_)));
         debug_assert!(matches!(pool.node(FALSE_NODE), Node::Lam(_)));
-        self.envs.clear();
-        self.stack.clear();
-        self.work.clear();
-        self.max_trans = 0;
+        let mut envs = std::mem::take(&mut self.envs);
+        let mut stack = std::mem::take(&mut self.stack);
+        let mut max_trans = 0u64;
         let mut branches = 1usize;
 
-        let mut t = root;
-        let mut env = NIL;
-        let mut store = Store::new();
-        let mut contr = 0u64;
-        let mut trans = 0u64;
-        let mut reading = false;
+        let beta_cap = budget.beta;
+        let trans_cap = budget.trans;
+        let mut nodes = pool.nodes.as_slice();
+        let mut pn = nodes[root as usize];
+        let mut env = init_env;
+        let mut store_dirty = false;
+        let mut contr = init_contr;
+        let mut trans = init_trans;
 
         loop {
             // ---- one branch to its leaf ----------------------------------
             // `end`: None = full normal form reached; Some(f) = branch died.
             let end: Option<Fate> = 'run: loop {
                 trans += 1;
-                if trans > budget.trans {
+                if trans > trans_cap {
                     break 'run Some(Fate::Unknown);
                 }
-                if reading {
-                    // Readback: pull the next pending normalization job.
-                    // Invariant: only Norm/Skip are reachable here (rigid
-                    // arrivals convert whole runs; value arrivals enter
-                    // readback only over Norm/Skip). Debug builds assert
-                    // it; release keeps the defensive arms, which handle
-                    // Arg/Cnot1 identically to Norm and Prim1/Cnot2 as
-                    // Skip, so a broken invariant degrades rather than
-                    // corrupting a sweep mid-flight.
-                    match self.stack.pop() {
-                        None => break 'run None,
-                        Some(f) => {
-                            debug_assert!(
-                                matches!(f, Frame::Norm(..) | Frame::Skip),
-                                "readback reached a non-readback frame: {f:?}"
-                            );
-                            match f {
-                                Frame::Norm(nt, ne) | Frame::Arg(nt, ne) | Frame::Cnot1(nt, ne) => {
-                                    t = nt;
-                                    env = ne;
-                                    reading = false;
+                let do_convert = match pn.tag() {
+                    PackedNode::TAG_APP => {
+                        let (f, a) = pn.app_parts();
+                        stack.push(Frame::arg(a, env));
+                        pn = nodes[f as usize];
+                        continue 'run;
+                    }
+                    PackedNode::TAG_APP_LAM => {
+                        let (f, a) = pn.app_parts();
+                        trans += 1;
+                        if trans > trans_cap {
+                            break 'run Some(Fate::Unknown);
+                        }
+                        let next_env = envs.len() as u32;
+                        debug_assert!(a & RIGID_TAG == 0 && env & HOP_TAG == 0);
+                        envs.push(EnvCell {
+                            w0: a,
+                            w1: env,
+                            parent: env,
+                        });
+                        env = next_env;
+                        contr += 1;
+                        if contr >= beta_cap {
+                            break 'run Some(Fate::Unknown);
+                        }
+                        let b = nodes[f as usize].lam_body();
+                        pn = nodes[b as usize];
+                        continue 'run;
+                    }
+                    PackedNode::TAG_LAM => {
+                        let b = pn.lam_body();
+                        match stack.last().copied() {
+                            Some(fr) if fr.is_arg() => {
+                                stack.pop();
+                                let (at, ae) = fr.pair();
+                                let next_env = envs.len() as u32;
+                                debug_assert!(at & RIGID_TAG == 0 && ae & HOP_TAG == 0);
+                                envs.push(EnvCell {
+                                    w0: at,
+                                    w1: ae,
+                                    parent: env,
+                                });
+                                env = next_env;
+                                contr += 1;
+                                if contr >= beta_cap {
+                                    break 'run Some(Fate::Unknown);
                                 }
-                                Frame::Skip | Frame::Prim1(_) | Frame::Cnot2(..) => {}
+                                pn = nodes[b as usize];
+                                continue 'run;
+                            }
+                            Some(fr) if fr.is_wait() => {
+                                break 'run Some(Fate::Err(ErrKind::Species));
+                            }
+                            _ => {
+                                let next_env = envs.len() as u32;
+                                envs.push(EnvCell {
+                                    w0: RIGID_TAG,
+                                    w1: 0,
+                                    parent: env,
+                                });
+                                env = next_env;
+                                pn = nodes[b as usize];
+                                continue 'run;
                             }
                         }
                     }
-                    continue;
-                }
-                match pool.node(t) {
-                    Node::App(f, a) => {
-                        self.stack.push(Frame::Arg(a, env));
-                        t = f;
-                    }
-                    Node::Lam(b) => match self.stack.last() {
-                        Some(&Frame::Arg(at, ae)) => {
-                            // β-contraction.
-                            self.stack.pop();
-                            env = self.push_env(Val::Clo(at, ae), env);
-                            t = b;
-                            contr += 1;
-                            if contr >= budget.beta {
-                                break 'run Some(Fate::Unknown);
-                            }
-                        }
-                        Some(Frame::Prim1(_)) | Some(Frame::Cnot1(..)) | Some(Frame::Cnot2(..)) => {
-                            // λ-value fed to a primitive: species Err, before
-                            // the value's interior is normalized.
-                            break 'run Some(Fate::Err(ErrKind::Species));
-                        }
-                        _ => {
-                            // Normal-form position: normalize under the binder.
-                            env = self.push_env(Val::Rigid, env);
-                            t = b;
-                        }
-                    },
-                    Node::Var(i) => {
+                    PackedNode::TAG_VAR => {
+                        let i = pn.var_idx();
                         let mut e = env;
-                        for _ in 1..i {
-                            e = self.envs[e as usize].1;
+                        if i > 1 {
+                            for _ in 1..i {
+                                e = envs[e as usize].parent;
+                            }
                         }
-                        let mut v = self.envs[e as usize].0;
-                        if HOPS {
-                            // The uncompressed machine reads this cell now,
-                            // at transition `trans`, then spends one
-                            // transition per alias hop before it reads the
-                            // final cell; nothing else moves in between, so
-                            // the final cell is read at `trans + hops` and
-                            // a cap inside the chain is a death at exactly
-                            // `budget.trans + 1`.
-                            let hops = match v {
-                                Val::Hop(fin, hops) => {
-                                    v = self.envs[fin as usize].0;
-                                    hops
-                                }
-                                Val::Clo(ct, _) if matches!(pool.node(ct), Node::Var(_)) => {
-                                    let mut chain = std::mem::take(&mut self.chain);
-                                    chain.clear();
-                                    let (mut c, mut cv) = (e, v);
-                                    let walked = loop {
-                                        chain.push(c);
-                                        if hop_charge(trans, chain.len() as u64, budget.trans)
-                                            .is_err()
-                                        {
-                                            break None;
-                                        }
-                                        let Val::Clo(ct, ce) = cv else {
-                                            unreachable!("chain cells hold Var closures")
-                                        };
-                                        let Node::Var(j) = pool.node(ct) else {
-                                            unreachable!("chain cells hold Var closures")
-                                        };
-                                        let mut n = ce;
-                                        for _ in 1..j {
-                                            n = self.envs[n as usize].1;
-                                        }
-                                        let nv = self.envs[n as usize].0;
-                                        match nv {
-                                            // An already-compressed suffix.
-                                            Val::Hop(fin, tail) => break Some((fin, tail)),
-                                            Val::Clo(nt, _)
-                                                if matches!(pool.node(nt), Node::Var(_)) =>
-                                            {
-                                                (c, cv) = (n, nv);
-                                            }
-                                            _ => break Some((n, 0)),
-                                        }
-                                    };
-                                    let Some((fin, tail)) = walked else {
-                                        self.chain = chain;
-                                        trans = budget.trans.saturating_add(1);
-                                        break 'run Some(Fate::Unknown);
-                                    };
-                                    let m = chain.len() as u32;
-                                    for (k, &ck) in chain.iter().enumerate() {
-                                        debug_assert!(fin < ck);
-                                        self.envs[ck as usize].0 =
-                                            Val::Hop(fin, m - k as u32 + tail);
-                                    }
-                                    self.chain = chain;
-                                    v = self.envs[fin as usize].0;
-                                    m + tail
-                                }
-                                _ => 0,
-                            };
-                            match hop_charge(trans, u64::from(hops), budget.trans) {
-                                Ok(t) => trans = t,
+                        let cell = envs[e as usize];
+                        let (mut w0, mut w1) = (cell.w0, cell.w1);
+                        if HOPS && (w1 & HOP_TAG != 0) {
+                            let hops = w1 & !HOP_TAG;
+                            match hop_charge(trans, u64::from(hops), trans_cap) {
+                                Ok(nt) => trans = nt,
                                 Err(dead) => {
                                     trans = dead;
                                     break 'run Some(Fate::Unknown);
                                 }
                             }
-                        }
-                        match v {
-                            Val::Clo(ct, ce) => {
-                                t = ct;
-                                env = ce;
+                            let fc = envs[w0 as usize];
+                            w0 = fc.w0;
+                            w1 = fc.w1;
+                            if w0 & RIGID_TAG == 0 {
+                                pn = nodes[w0 as usize];
+                                env = w1;
+                                continue 'run;
                             }
-                            Val::Rigid => {
-                                self.convert_run();
-                                reading = true;
-                            }
-                            Val::Hop(..) => {
-                                unreachable!("a chain's final cell is never compressed")
-                            }
-                        }
-                    }
-                    Node::Prim(p) => {
-                        // The contiguous Arg frames on top are this prim's
-                        // spine arguments.
-                        let mut nargs = 0usize;
-                        while nargs < self.stack.len()
-                            && matches!(self.stack[self.stack.len() - 1 - nargs], Frame::Arg(..))
-                        {
-                            nargs += 1;
-                        }
-                        if nargs >= p.arity() {
-                            match p {
-                                Prim::New => {
-                                    // Discards its argument unevaluated,
-                                    // species-blind.
-                                    self.stack.pop();
-                                    match store.alloc(budget.max_qubits) {
-                                        Ok(q) => {
-                                            t = pool.push(Node::Handle(q, 0));
-                                            env = NIL;
-                                            contr += 1;
-                                            if contr >= budget.beta {
-                                                break 'run Some(Fate::Unknown);
-                                            }
+                        } else if w0 & RIGID_TAG == 0 {
+                            let next_pn = nodes[w0 as usize];
+                            if HOPS && next_pn.is_var() {
+                                // Fast inline 1-hop resolution (~100% of calls in
+                                // divergers land on an already-compressed or non-var
+                                // target) without taking `&mut trans` on the stack.
+                                let j = next_pn.var_idx();
+                                let mut n = w1;
+                                if j > 1 {
+                                    for _ in 1..j {
+                                        n = envs[n as usize].parent;
+                                    }
+                                }
+                                let nc = envs[n as usize];
+                                if nc.w1 & HOP_TAG != 0 {
+                                    let hops = (nc.w1 & !HOP_TAG) + 1;
+                                    match hop_charge(trans, u64::from(hops), trans_cap) {
+                                        Ok(nt) => trans = nt,
+                                        Err(dead) => {
+                                            trans = dead;
+                                            break 'run Some(Fate::Unknown);
                                         }
-                                        Err(c) => break 'run Some(Fate::Capacity(c)),
                                     }
-                                }
-                                Prim::Cnot => {
-                                    let Some(Frame::Arg(a1t, a1e)) = self.stack.pop() else {
-                                        unreachable!()
-                                    };
-                                    let Some(Frame::Arg(a2t, a2e)) = self.stack.pop() else {
-                                        unreachable!()
-                                    };
-                                    self.stack.push(Frame::Cnot1(a2t, a2e));
-                                    t = a1t;
-                                    env = a1e;
-                                }
-                                // Every remaining prim is unary: gates and
-                                // meas share the wait-for-WHNF frame.
-                                _ => {
-                                    let Some(Frame::Arg(at, ae)) = self.stack.pop() else {
-                                        unreachable!()
-                                    };
-                                    self.stack.push(Frame::Prim1(p));
-                                    t = at;
-                                    env = ae;
-                                }
-                            }
-                        } else if matches!(
-                            self.stack
-                                .len()
-                                .checked_sub(1 + nargs)
-                                .map(|i| &self.stack[i]),
-                            Some(Frame::Prim1(_)) | Some(Frame::Cnot1(..)) | Some(Frame::Cnot2(..))
-                        ) {
-                            // Bare/undersaturated primitive is a canonical
-                            // non-handle value in a primitive's argument.
-                            break 'run Some(Fate::Err(ErrKind::Species));
-                        } else {
-                            // Neutral head in normal-form position: its
-                            // arguments become normalization jobs.
-                            self.convert_run();
-                            reading = true;
-                        }
-                    }
-                    Node::Handle(q, e) => match self.stack.last().copied() {
-                        Some(Frame::Arg(..)) => {
-                            break 'run Some(Fate::Err(ErrKind::HandleApplied));
-                        }
-                        Some(Frame::Prim1(p)) if p != Prim::Meas => {
-                            self.stack.pop();
-                            match store.consume(q, e) {
-                                Ok(()) => {
-                                    let r = store.apply_gate1(p, q);
-                                    match r {
-                                        Ok(()) => {
-                                            t = pool.push(Node::Handle(q, e + 1));
-                                            env = NIL;
-                                            contr += 1;
-                                            if contr >= budget.beta {
-                                                break 'run Some(Fate::Unknown);
-                                            }
+                                    let fin = nc.w0;
+                                    envs[e as usize].w0 = fin;
+                                    envs[e as usize].w1 = hops | HOP_TAG;
+                                    let fc = envs[fin as usize];
+                                    w0 = fc.w0;
+                                    w1 = fc.w1;
+                                    if w0 & RIGID_TAG == 0 {
+                                        pn = nodes[w0 as usize];
+                                        env = w1;
+                                        continue 'run;
+                                    }
+                                } else if nc.w0 & RIGID_TAG != 0 || !nodes[nc.w0 as usize].is_var()
+                                {
+                                    match hop_charge(trans, 1, trans_cap) {
+                                        Ok(nt) => trans = nt,
+                                        Err(dead) => {
+                                            trans = dead;
+                                            break 'run Some(Fate::Unknown);
                                         }
-                                        Err(c) => break 'run Some(Fate::Capacity(c)),
                                     }
-                                }
-                                Err(k) => break 'run Some(Fate::Err(k)),
-                            }
-                        }
-                        Some(Frame::Prim1(Prim::Meas)) => {
-                            self.stack.pop();
-                            match store.peek(q, e) {
-                                Ok(()) => {
-                                    branches += 1;
-                                    if branches > budget.max_branches {
-                                        // Fork aborted whole: pre-projection
-                                        // store mass, both children dropped.
-                                        break 'run Some(Fate::Capacity(Capacity::Branches));
+                                    envs[e as usize].w0 = n;
+                                    envs[e as usize].w1 = 1 | HOP_TAG;
+                                    w0 = nc.w0;
+                                    w1 = nc.w1;
+                                    if w0 & RIGID_TAG == 0 {
+                                        pn = nodes[w0 as usize];
+                                        env = w1;
+                                        continue 'run;
                                     }
-                                    let mut s1 = store.clone();
-                                    s1.measure_project(q, true);
-                                    store.measure_project(q, false);
-                                    self.work.push(Branch {
-                                        t: FALSE_NODE,
-                                        env: NIL,
-                                        stack: self.stack.clone(),
-                                        store: s1,
-                                        contr,
+                                } else {
+                                    match compress_chain(
+                                        nodes,
+                                        &mut envs,
+                                        &mut self.chain,
+                                        e,
+                                        n,
+                                        nc.w0,
+                                        nc.w1,
                                         trans,
-                                    });
-                                    t = TRUE_NODE;
-                                    env = NIL;
+                                        trans_cap,
+                                    ) {
+                                        Ok((fw0, fw1, nt)) => {
+                                            trans = nt;
+                                            w0 = fw0;
+                                            w1 = fw1;
+                                            if w0 & RIGID_TAG == 0 {
+                                                pn = nodes[w0 as usize];
+                                                env = w1;
+                                                continue 'run;
+                                            }
+                                        }
+                                        Err(dead) => {
+                                            trans = dead;
+                                            break 'run Some(Fate::Unknown);
+                                        }
+                                    }
                                 }
-                                Err(k) => break 'run Some(Fate::Err(k)),
+                            } else {
+                                pn = next_pn;
+                                env = w1;
+                                continue 'run;
                             }
                         }
-                        Some(Frame::Cnot1(a2t, a2e)) => {
-                            self.stack.pop();
-                            self.stack.push(Frame::Cnot2(q, e));
-                            t = a2t;
-                            env = a2e;
+                        debug_assert_eq!(w1 & HOP_TAG, 0);
+                        true
+                    }
+                    PackedNode::TAG_PRIM => {
+                        let p = prim_from_u8(pn.0 as u8);
+                        let (act, nc, nd) = step_prim(
+                            p,
+                            pool,
+                            &mut stack,
+                            &mut self.store_buf,
+                            store_dirty,
+                            contr,
+                            budget,
+                        );
+                        contr = nc;
+                        store_dirty = nd;
+                        match act {
+                            StepAction::Continue(nt, ne) => {
+                                nodes = pool.nodes.as_slice();
+                                pn = nodes[nt as usize];
+                                env = ne;
+                                continue 'run;
+                            }
+                            StepAction::Readback { convert } => {
+                                nodes = pool.nodes.as_slice();
+                                convert
+                            }
+                            StepAction::End(res) => break 'run res,
                         }
-                        Some(Frame::Cnot2(q1, e1)) => {
-                            self.stack.pop();
-                            // Epoch validity first (the more informative
-                            // diagnosis), then coincidence, then atomic
-                            // consumption — the reference's exact order.
-                            if let Err(k) = store.peek(q1, e1) {
-                                break 'run Some(Fate::Err(k));
+                    }
+                    _ => {
+                        let (q, e) = pn.app_parts();
+                        let (act, nc, nb) = step_handle(
+                            q,
+                            e,
+                            pool,
+                            &mut stack,
+                            &mut self.store_buf,
+                            &mut self.work,
+                            branches,
+                            contr,
+                            trans,
+                            budget,
+                        );
+                        contr = nc;
+                        branches = nb;
+                        match act {
+                            StepAction::Continue(nt, ne) => {
+                                nodes = pool.nodes.as_slice();
+                                pn = nodes[nt as usize];
+                                env = ne;
+                                continue 'run;
                             }
-                            if let Err(k) = store.peek(q, e) {
-                                break 'run Some(Fate::Err(k));
+                            StepAction::Readback { convert } => {
+                                nodes = pool.nodes.as_slice();
+                                convert
                             }
-                            if q1 == q {
-                                break 'run Some(Fate::Err(ErrKind::SameQubit));
-                            }
-                            store.consume(q1, e1).expect("peeked");
-                            store.consume(q, e).expect("peeked");
-                            store.apply_cnot(q1, q);
-                            // λz. z #(q1,e1+1) #(q2,e2+1)
-                            let h1 = pool.push(Node::Handle(q1, e1 + 1));
-                            let h2 = pool.push(Node::Handle(q, e + 1));
-                            let v = pool.push(Node::Var(1));
-                            let a1 = pool.push(Node::App(v, h1));
-                            let a2 = pool.push(Node::App(a1, h2));
-                            t = pool.push(Node::Lam(a2));
-                            env = NIL;
-                            contr += 1;
-                            if contr >= budget.beta {
-                                break 'run Some(Fate::Unknown);
-                            }
+                            StepAction::End(res) => break 'run res,
                         }
-                        _ => {
-                            // Handle is a normal-form leaf.
-                            reading = true;
+                    }
+                };
+                if do_convert {
+                    convert_run(&mut stack);
+                }
+                loop {
+                    trans += 1;
+                    if trans > trans_cap {
+                        break 'run Some(Fate::Unknown);
+                    }
+                    match stack.pop() {
+                        None => break 'run None,
+                        Some(f) => {
+                            if f == Frame::SKIP {
+                                continue;
+                            }
+                            let (nt, ne) = f.pair();
+                            pn = nodes[nt as usize];
+                            env = ne;
+                            continue 'run;
                         }
-                    },
+                    }
                 }
             };
 
             // ---- emit the leaf, pull the next branch ---------------------
-            self.max_trans = self.max_trans.max(trans);
-            let mass = store.mass();
-            match end {
-                None => match mass {
-                    Some(_) => leaves.push(Leaf {
-                        fate: Fate::Halt(store),
-                        mass,
-                        steps: contr,
-                    }),
-                    None => leaves.push(Leaf {
-                        fate: Fate::Capacity(Capacity::Amplitude),
-                        mass: None,
-                        steps: contr,
-                    }),
-                },
-                Some(f) => leaves.push(Leaf {
-                    fate: f,
-                    mass,
+            max_trans = max_trans.max(trans);
+            if !store_dirty {
+                leaves.push(Leaf {
+                    fate: match end {
+                        None => Fate::Halt(Store::new()),
+                        Some(f) => f,
+                    },
+                    mass: Some(Dw::ONE),
                     steps: contr,
-                }),
+                });
+            } else {
+                let mass = self.store_buf.mass();
+                match end {
+                    None => match mass {
+                        Some(_) => {
+                            let s = std::mem::replace(&mut self.store_buf, Store::new());
+                            leaves.push(Leaf {
+                                fate: Fate::Halt(s),
+                                mass,
+                                steps: contr,
+                            });
+                        }
+                        None => {
+                            leaves.push(Leaf {
+                                fate: Fate::Capacity(Capacity::Amplitude),
+                                mass: None,
+                                steps: contr,
+                            });
+                            self.store_buf.reset();
+                        }
+                    },
+                    Some(f) => {
+                        leaves.push(Leaf {
+                            fate: f,
+                            mass,
+                            steps: contr,
+                        });
+                        self.store_buf.reset();
+                    }
+                }
             }
             match self.work.pop() {
                 None => break,
                 Some(b) => {
-                    t = b.t;
+                    nodes = pool.nodes.as_slice();
+                    pn = nodes[b.t as usize];
                     env = b.env;
-                    self.stack = b.stack;
-                    store = b.store;
+                    stack = b.stack;
+                    self.store_buf = b.store;
+                    store_dirty = true;
                     contr = b.contr;
                     trans = b.trans;
-                    reading = false;
                 }
             }
         }
 
-        // Don't hold peak arenas forever (the classical machine's lesson).
-        // Reassignment rather than `shrink_to`, for the reason measured at
-        // the classical machine's copy of this block: dropping the vector
-        // `free`s the oversized block outright, while a shrinking
-        // `realloc` can be satisfied in place and keeps the pages charged
-        // to the process.
+        // Don't hold peak arenas forever (only check when a run actually grew huge).
         const KEEP: usize = 1 << 20;
-        if self.envs.capacity() > KEEP {
-            self.envs = Vec::with_capacity(KEEP);
+        if max_trans > KEEP as u64 {
+            if envs.capacity() > KEEP {
+                envs = Vec::new();
+            }
+            if stack.capacity() > KEEP {
+                stack = Vec::new();
+            }
+            if self.chain.capacity() > KEEP {
+                self.chain = Vec::new();
+            }
         }
-        if self.stack.capacity() > KEEP {
-            self.stack = Vec::with_capacity(KEEP);
-        }
-        if self.chain.capacity() > KEEP {
-            self.chain = Vec::with_capacity(KEEP);
-        }
+        self.envs = envs;
+        self.stack = stack;
+        self.max_trans = max_trans;
     }
 
-    /// Decode + apply signature + run: the sweep entry point.
-    ///
-    /// One entry for both modes. `cond = Some(k)` is Object B — the program
-    /// receives the dimension as a Church numeral BEFORE the signature,
-    /// `p k̄ ⟨sig⟩`; `cond = None` is the unconditioned M_Fock sweep.
-    /// (Two entry points and a seven-argument list were the same function
-    /// twice; the bundle is what retired the `too_many_arguments` allow.)
-    ///
-    /// # Panics
-    ///
-    /// On a degenerate budget — see [`Budget::validate`].
     pub fn run_into_with(
         &mut self,
         pool: &mut Pool,
@@ -729,14 +1415,97 @@ impl Machine {
         budget: &Budget,
         leaves: &mut Vec<Leaf>,
     ) {
+        self.run_into_with_checked(pool, prog, budget, leaves, true);
+    }
+
+    /// Like [`Machine::run_into_with`], with `try_prefix = false` when the caller
+    /// already pruned prefix-decidable terms via [`check_prefix`].
+    pub fn run_into_with_checked(
+        &mut self,
+        pool: &mut Pool,
+        prog: &QProgram,
+        budget: &Budget,
+        leaves: &mut Vec<Leaf>,
+        try_prefix: bool,
+    ) {
+        let k = prog.order.len();
+        if prog.cond.is_none()
+            && prog.len >= 4
+            && budget.beta > k as u64
+            && budget.trans > (2 * k) as u64
+        {
+            if try_prefix {
+                if let PrefixVerdict::Decided(err, steps, max_trans) =
+                    check_prefix(prog.enc, prog.len, prog.order, budget)
+                {
+                    budget.validate().expect("degenerate budget");
+                    self.max_trans = max_trans;
+                    leaves.push(Leaf {
+                        fate: Fate::Err(err),
+                        mass: Some(Dw::ONE),
+                        steps,
+                    });
+                    return;
+                }
+            }
+            let bits = if prog.len == 64 {
+                prog.enc
+            } else {
+                prog.enc << (64 - prog.len)
+            };
+            let m = ((bits.leading_zeros() / 2) as usize)
+                .min(k)
+                .min(((prog.len - 1) / 2) as usize);
+            let body_len = prog.len - (2 * m) as u8;
+
+            pool.clear();
+            let root = pool
+                .decode_u64(prog.enc, body_len)
+                .expect("QProgram guarantees a canonical encoding");
+            self.envs.clear();
+            self.stack.clear();
+            for &p in prog.order[m..].iter().rev() {
+                self.stack.push(Frame::arg(prim_slot(p), NIL));
+            }
+            let mut env = NIL;
+            for &p in &prog.order[..m] {
+                let next_env = self.envs.len() as u32;
+                self.envs.push(EnvCell {
+                    w0: prim_slot(p),
+                    w1: NIL,
+                    parent: env,
+                });
+                env = next_env;
+            }
+            if budget.trans <= 4096 {
+                self.run_into_impl::<false>(
+                    pool,
+                    root,
+                    env,
+                    m as u64,
+                    (k + m) as u64,
+                    budget,
+                    leaves,
+                );
+            } else {
+                self.run_into_impl::<true>(
+                    pool,
+                    root,
+                    env,
+                    m as u64,
+                    (k + m) as u64,
+                    budget,
+                    leaves,
+                );
+            }
+            return;
+        }
         pool.clear();
-        // Infallible: `QProgram` cannot be built from bits that do not
-        // decode to exactly one term of exactly `len` bits.
         let mut root = pool
             .decode_u64(prog.enc, prog.len)
             .expect("QProgram guarantees a canonical encoding");
-        if let Some(k) = prog.cond {
-            let num = pool.numeral(k);
+        if let Some(ck) = prog.cond {
+            let num = pool.numeral(ck);
             root = pool.push(Node::App(root, num));
         }
         let sig = pool.apply_signature(root, prog.order);
@@ -851,6 +1620,25 @@ impl<'a> QProgram<'a> {
             cond,
             order,
         })
+    }
+
+    /// Fast constructor for terms produced directly by `blc::enumerate`,
+    /// which are canonical by construction (verified in debug builds).
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_enumerated(
+        enc: u64,
+        len: u8,
+        cond: Option<u32>,
+        order: &'a [Prim],
+    ) -> QProgram<'a> {
+        debug_assert!((1..=64).contains(&len) && is_canonical(enc, len));
+        QProgram {
+            enc,
+            len,
+            cond,
+            order,
+        }
     }
 
     /// The packed wire bits, MSB-first in the low [`QProgram::len_bits`] bits.
@@ -1034,10 +1822,12 @@ mod tests {
             let root = pool.decode_u64(prog.enc, prog.len).expect("canonical");
             let sig = pool.apply_signature(root, prog.order);
             let mut leaves = Vec::new();
+            m.envs.clear();
+            m.stack.clear();
             if hops {
-                m.run_into_impl::<true>(pool, sig, budget, &mut leaves);
+                m.run_into_impl::<true>(pool, sig, NIL, 0, 0, budget, &mut leaves);
             } else {
-                m.run_into_impl::<false>(pool, sig, budget, &mut leaves);
+                m.run_into_impl::<false>(pool, sig, NIL, 0, 0, budget, &mut leaves);
             }
             (leaves, m.max_trans)
         };
@@ -1115,10 +1905,12 @@ mod tests {
                 let root = pool.from_term(&t);
                 let sig = pool.apply_signature(root, &FROZEN);
                 let mut leaves = Vec::new();
+                m.envs.clear();
+                m.stack.clear();
                 if hops {
-                    m.run_into_impl::<true>(pool, sig, budget, &mut leaves);
+                    m.run_into_impl::<true>(pool, sig, NIL, 0, 0, budget, &mut leaves);
                 } else {
-                    m.run_into_impl::<false>(pool, sig, budget, &mut leaves);
+                    m.run_into_impl::<false>(pool, sig, NIL, 0, 0, budget, &mut leaves);
                 }
                 (leaves, m.max_trans)
             };

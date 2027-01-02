@@ -63,9 +63,8 @@ mod search {
 
     use crate::args::{self, Args, R};
     use blam::blc::wire::parse_all;
-    use blam::classical::certificate::search::{try_kill, Kill};
-    use blam::classical::certificate::CertBudgets;
-    use blam::classical::certificate::{head_step, PTerm, Step};
+    use blam::classical::certificate::search::{try_kill_or_hnf, Kill};
+    use blam::classical::certificate::{CertBudgets, PTerm};
     use blam::Term;
     use rayon::prelude::*;
     use std::io::Write;
@@ -75,26 +74,6 @@ mod search {
         budgets: CertBudgets,
         descend_depth: u32,
         threads: usize,
-    }
-
-    /// Bounded head reduction to hnf. Some(hnf) if reached, None otherwise.
-    fn head_normalize(t: &PTerm, steps: u32, nodes: u64) -> Option<PTerm> {
-        let mut cur = t.clone();
-        let mut size = cur.nodes() as i64;
-        for _ in 0..steps {
-            if size > nodes as i64 {
-                return None;
-            }
-            cur = match head_step(&cur, nodes) {
-                Step::Did(next, d) => {
-                    size += d;
-                    next
-                }
-                Step::Nf => return Some(cur),
-                Step::MetaHead | Step::TooBig => return None,
-            };
-        }
-        None
     }
 
     /// Strip leading lambdas, then split the spine: (depth, head var, args).
@@ -116,17 +95,19 @@ mod search {
 
     /// The library sweep plus this tool's hnf descent: run the four-rung
     /// ladder on `t`, and on failure recurse into the closed spine
-    /// arguments of its hnf. Returns the kill and the spine path it sits
-    /// at (empty = the term itself).
+    /// arguments of its hnf (reusing the hnf already reached by the
+    /// discovery trace instead of re-running head reduction). Returns the
+    /// kill and the spine path it sits at (empty = the term itself).
     fn kill_with_descent(t: &Term, cfg: &Cfg, depth: u32, path: &str) -> Option<(String, Kill)> {
-        if let Some(kill) = try_kill(t, &cfg.budgets) {
-            return Some((path.to_string(), kill));
-        }
+        let hnf = match try_kill_or_hnf(t, &cfg.budgets) {
+            Ok(kill) => return Some((path.to_string(), kill)),
+            Err(hnf) => hnf,
+        };
         if depth >= cfg.descend_depth {
             return None;
         }
         // hnf descent: recurse into closed spine arguments
-        let hnf = head_normalize(&PTerm::from_term(t), cfg.budgets.steps, cfg.budgets.nodes)?;
+        let hnf = hnf?;
         let (_, _, args) = spine(&hnf);
         for (i, arg) in args.iter().enumerate() {
             // closed relative to nothing: v1 needs genuinely closed subterms
@@ -222,85 +203,104 @@ usage: blam cert search [flags]
             AtomicU64::new(0),
             AtomicU64::new(0),
         );
-        lines.par_iter().for_each(|bits| {
-            // Unreachable: both sources are preflighted above.
-            let t = parse_all(bits).expect("preflighted term");
-            let line = match kill_with_descent(&t, &cfg, 0, "") {
-                Some((path, kill)) => {
-                    // One tag per class, `-ARG` when the certificate sits
-                    // on a spine argument; the counters keep the v1 top /
-                    // v1 arg split the summary line has always reported.
-                    let (tag, cols) = match &kill {
-                        Kill::V1(cert, _) => {
-                            if path.is_empty() {
-                                kills_top.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                kills_arg.fetch_add(1, Ordering::Relaxed);
+        // Schedule one term at a time via an atomic index counter (eliminating
+        // static rayon range straggling on deep `--steps 4000` runs) and buffer
+        // stdout per worker instead of locking stdout 4,109 times.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = rayon::current_num_threads().min(lines.len().max(1));
+        (0..workers).into_par_iter().for_each(|_| {
+            let mut buf = String::with_capacity(8192);
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(bits) = lines.get(i) else {
+                    break;
+                };
+                // Unreachable: both sources are preflighted above.
+                let t = parse_all(bits).expect("preflighted term");
+                let line = match kill_with_descent(&t, &cfg, 0, "") {
+                    Some((path, kill)) => {
+                        let (tag, cols) = match &kill {
+                            Kill::V1(cert, _) => {
+                                if path.is_empty() {
+                                    kills_top.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    kills_arg.fetch_add(1, Ordering::Relaxed);
+                                }
+                                (
+                                    "RATCHET",
+                                    format!(
+                                        "head={}\tw={}\tc0={}",
+                                        cert.a.to_bits(),
+                                        cert.w,
+                                        cert.c0.to_bits()
+                                    ),
+                                )
                             }
-                            (
-                                "RATCHET",
-                                format!(
-                                    "head={}\tw={}\tc0={}",
-                                    cert.a.to_bits(),
-                                    cert.w,
-                                    cert.c0.to_bits()
-                                ),
-                            )
+                            Kill::Htr(cert, _) => {
+                                kills_htr.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    "RATCHET2",
+                                    format!(
+                                        "head={}\tw={}\tc0={}\ti={}",
+                                        cert.a.to_bits(),
+                                        cert.w,
+                                        cert.c0.to_bits(),
+                                        cert.i.to_bits()
+                                    ),
+                                )
+                            }
+                            Kill::Selector(cert, _) => {
+                                kills_sel.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    "SELECTOR",
+                                    format!(
+                                        "head={}\tw={}\tp={}\tc0={}",
+                                        cert.a.to_bits(),
+                                        cert.w,
+                                        cert.p,
+                                        cert.c0.to_bits()
+                                    ),
+                                )
+                            }
+                            Kill::Pdr(cert, _) => {
+                                kills_pdr.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    "PDR",
+                                    format!(
+                                        "head={}\tw={}\tp={}\tc0={}",
+                                        cert.a.to_bits(),
+                                        cert.w,
+                                        cert.p,
+                                        cert.c0.to_bits()
+                                    ),
+                                )
+                            }
+                        };
+                        if path.is_empty() {
+                            format!("{tag}\t{bits}\t{cols}")
+                        } else {
+                            format!("{tag}-ARG\t{bits}\tat={path}\t{cols}")
                         }
-                        Kill::Htr(cert, _) => {
-                            kills_htr.fetch_add(1, Ordering::Relaxed);
-                            (
-                                "RATCHET2",
-                                format!(
-                                    "head={}\tw={}\tc0={}\ti={}",
-                                    cert.a.to_bits(),
-                                    cert.w,
-                                    cert.c0.to_bits(),
-                                    cert.i.to_bits()
-                                ),
-                            )
-                        }
-                        Kill::Selector(cert, _) => {
-                            kills_sel.fetch_add(1, Ordering::Relaxed);
-                            (
-                                "SELECTOR",
-                                format!(
-                                    "head={}\tw={}\tp={}\tc0={}",
-                                    cert.a.to_bits(),
-                                    cert.w,
-                                    cert.p,
-                                    cert.c0.to_bits()
-                                ),
-                            )
-                        }
-                        Kill::Pdr(cert, _) => {
-                            kills_pdr.fetch_add(1, Ordering::Relaxed);
-                            (
-                                "PDR",
-                                format!(
-                                    "head={}\tw={}\tp={}\tc0={}",
-                                    cert.a.to_bits(),
-                                    cert.w,
-                                    cert.p,
-                                    cert.c0.to_bits()
-                                ),
-                            )
-                        }
-                    };
-                    if path.is_empty() {
-                        format!("{tag}\t{bits}\t{cols}")
-                    } else {
-                        format!("{tag}-ARG\t{bits}\tat={path}\t{cols}")
                     }
+                    None => {
+                        none.fetch_add(1, Ordering::Relaxed);
+                        format!("none\t{bits}")
+                    }
+                };
+                buf.push_str(&line);
+                buf.push('\n');
+                if buf.len() >= 8192 {
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    lock.write_all(buf.as_bytes()).unwrap();
+                    buf.clear();
                 }
-                None => {
-                    none.fetch_add(1, Ordering::Relaxed);
-                    format!("none\t{bits}")
-                }
-            };
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            writeln!(lock, "{line}").unwrap();
+            }
+            if !buf.is_empty() {
+                let stdout = std::io::stdout();
+                let mut lock = stdout.lock();
+                lock.write_all(buf.as_bytes()).unwrap();
+            }
         });
         eprintln!(
         "cert search: {} terms; ratchet {} top + {} arg, htr {}, selector {}, pdr {}; total {}; unresolved {}",

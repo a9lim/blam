@@ -7,13 +7,16 @@ expands a term, so let-floating, λ-lifting, sharing two equal subterms, and
 floating a constant function out of a binder are invisible to it. Sean
 Palmer's 2-bit improvement of the self-interpreter (170 → 168) is one such
 expansion; the self-interpreter and the universal machine have their own
-records (`self-interpreter/`). This document covers the rest of tromp/AIT:
+records (`self-interpreter/`). This document covers the rest of tromp/AIT.
+The work went upstream as
+[tromp/AIT#13](https://github.com/tromp/AIT/pull/13), which Tromp merged on
+2026-12-20: 39 programs, 1,142 bits. A size given as tromp/AIT's, or as the
+original, is the one before that merge; §Upstream says what the repository
+holds now.
 
 - a sweep of every program in tromp/AIT with expansion-capable optimizers:
-  44 programs shrink, 463 bits in all;
-- readable sources for 36 of them, sent upstream as
-  [tromp/AIT#13](https://github.com/tromp/AIT/pull/13), several smaller than
-  the sweep's terms;
+  before the merge 44 programs shrank, 463 bits in all;
+- readable sources for 36 of them, several smaller than the sweep's terms;
 - redesigns of the universal machines:
   - IOCCC `uni8` 344 (43 bytes) → 304 strict (38 bytes) and 283 non-strict
     (36 bytes);
@@ -86,10 +89,13 @@ the term the η-free descent found.
 ## Artifacts
 
 `data/golf/machines/` holds each redesigned or ported program. The `.lam` is
-the readable source, as on the upstream branch, and the `.blc` is its
-compiled bits. BLC8 machines also ship packed `.blc8`.
+the readable source and the `.blc` its compiled bits; BLC8 machines also ship
+packed `.blc8`. Ten of the sources are tromp/AIT's own files since the merge
+and compile there to the same bits. The non-strict variants and `uniK_lazy`
+have no file upstream: the first three are comments in `uni8.lam`,
+`uni28.lam` and `uni2.lam`.
 
-| program | tromp/AIT | best strict | best non-strict |
+| program | tromp/AIT before | best strict | best non-strict |
 |---|---:|---:|---:|
 | `uni8` (BLC8 machine) | 344 (IOCCC; 355 compiled) | **304** | **283** |
 | `uni28` (BLC2 over bytes) | 500 | **390** | **370** |
@@ -425,9 +431,10 @@ Verification:
 
 ## The sweep
 
-The sweep covers all 117 `.lam` files of tromp/AIT as pinned (`ref/AIT` at
-`47b51dd`). The results are in `data/golf/sweep.tsv`, rendered by
-`tools/golf/table.py`. For each file it runs:
+The sweep covers the 117 `.lam` files of tromp/AIT before the merge (the
+fork's commit `47b51dd`). It has not been rerun at the current pin, where 42
+files have changed or arrived. The results are in `data/golf/sweep.tsv`,
+rendered by `tools/golf/table.py`. For each file it runs:
 
 - `letopt` over the let-free core at the largest affordable `k`, in both core
   modes;
@@ -436,10 +443,10 @@ The sweep covers all 117 `.lam` files of tromp/AIT as pinned (`ref/AIT` at
 - a certificate for every reported term.
 
 The reference is `blcc.py`'s size, which is Tromp's toolchain at its default
-slack. The source column gives the size of the readable source on the
-upstream branch (§Upstream), which may also carry a hand redesign; the note
-column marks the two results that only tie a size the source already states,
-and the gains kept out of the branch.
+slack. The source column gives the size of the readable source in #13,
+which may also carry a hand redesign; the note column marks the two results
+that only tie a size the source already states, and the gains kept out of
+the PR.
 
 Every gain was audited against its source. Records whose `in` term is the
 record itself count: the fast-growing terms, `hydra`, `loader`, `tweet`. A
@@ -512,9 +519,25 @@ No gain from β-golf: `BB/BB40.lam`, `BB/BB_Xi.lam`, `Sample.lam`, `ait/Aint.lam
 
 ## Upstream
 
-The sources go to Tromp as [tromp/AIT#13](https://github.com/tromp/AIT/pull/13),
-from the `golf` branch of the a9lim/AIT fork: one commit per program and
-change, each with its design note and verification, so any subset can be
-taken. Against upstream the branch changes 39 programs and saves 1,142 bits
-in all. `ref/AIT` here stays pinned to the fork's additive `master`; the
-`golf` branch modifies upstream files and never lands there.
+The sources went to Tromp as [tromp/AIT#13](https://github.com/tromp/AIT/pull/13),
+one commit per program and change, each with its design note and
+verification. He merged the branch whole on 2026-12-20 and has edited
+master since. `ref/AIT` is pinned to the fork's additive `master` on upstream
+`dacd889` (2026-12-22). There:
+
+- Every source but `SKint`'s is present and compiles to the size given
+  here: 38 programs, 1,134 of the 1,142 bits. `int.lam` and `uni.lam`, whose
+  comments Tromp rewrote, compile to the 162 and 184 bits of
+  `data/self-interpreter/machines/`, the terms the Lean proofs are about.
+- `SKint.lam` is his 144 again. The 136 (`Y1 CL Y1`) remains a certified
+  β-equal term, in the sweep.
+- Three files end in a different term. `squares.lam` ends in `squares`, the
+  endless sequence (217 bits), with `100squares` still 301 beside it;
+  `church.lam` and `min.lam` end in worked examples, with `d0` (29) and `min`
+  (49) as definitions.
+- `loader.lam` is a different program, a 1130-bit adaptation of maxilism's
+  CoC programs. The 1781 is `loader_1797.lam`, and `tweet.lam` (2134) still
+  embeds its `derive`.
+- `laver1.lam` is marked faulty. The fault is older than #13: the 268 and
+  the 262 agree on all 64 argument pairs below 8, and both give row `a` the
+  period `a`, where a Laver table's periods are powers of two.

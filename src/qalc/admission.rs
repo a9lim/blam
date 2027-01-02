@@ -17,7 +17,10 @@ use super::readback::{
 };
 use super::state::{Nf, NfState, NfTerminal, RunCore, Vert, Zipper};
 use super::term::{Dir, GateName, Term};
-use super::wf::{check as check_wf, kernel_projection};
+use super::wf::{
+    check_assuming_closed_term, closed_gate1_term, composed_run_wf_ok_assuming_closed_term,
+    kernel_projection,
+};
 use super::wire::{nf_state_bytes, parse_fixtures, CertEntries};
 
 pub const CANONICAL_STATE_CAP: usize = 300_000;
@@ -650,16 +653,16 @@ pub fn validate(
     certificate: Option<&CertEntries>,
     state_cap: usize,
 ) -> Result<AdmissionReport, AdmissionError> {
-    validate_inner(term, certificate, state_cap, None, true)
+    validate_with_carrier(term, certificate, state_cap, None, true).map(|(report, _)| report)
 }
 
-fn validate_inner(
+fn validate_with_carrier(
     term: &Term,
     certificate: Option<&CertEntries>,
     state_cap: usize,
     mut telemetry: Option<&mut AdmissionTelemetry>,
     with_digest: bool,
-) -> Result<AdmissionReport, AdmissionError> {
+) -> Result<(AdmissionReport, NfCarrier), AdmissionError> {
     if let Some(telemetry) = telemetry.as_mut() {
         telemetry.attempts += 1;
     }
@@ -671,7 +674,15 @@ fn validate_inner(
     }
     let carrier_result = measured(
         telemetry.as_mut().map(|telemetry| &mut telemetry.carrier),
-        || nf_carrier_and_columns(term, certificate, 2, state_cap),
+        || {
+            if state_cap > 1_000 && certificate.is_none() {
+                // On large canonical retries (>99% hit StateCap), test closure
+                // without recording flat_rows/col_spans first; materialize the
+                // full carrier only if it actually closes within `state_cap`.
+                super::readback::nf_carrier_closes(term, None, 2, state_cap)?;
+            }
+            nf_carrier_and_columns(term, certificate, 2, state_cap)
+        },
     );
     let carrier = carrier_result?;
     let gram_result = measured(
@@ -681,14 +692,31 @@ fn validate_inner(
     let gram = gram_result?;
 
     let obligations_started = telemetry.as_ref().map(|_| Instant::now());
+    let need_arrivals = certificate.is_some();
     let mut arrivals: HashMap<Vec<Dir>, Vec<Arrival>> = HashMap::default();
+    let term_closed = closed_gate1_term(term);
     let mut wf_violations = 0usize;
     for state in &carrier.order {
         let NfState::Run(run) = state else {
             continue;
         };
+        if !term_closed {
+            wf_violations += 1;
+            if !need_arrivals {
+                continue;
+            }
+        }
+        if !need_arrivals {
+            if term_closed {
+                wf_violations +=
+                    usize::from(!composed_run_wf_ok_assuming_closed_term(term, &run.token));
+            }
+            continue;
+        }
         let core = kernel_projection(&run.token);
-        wf_violations += usize::from(!check_wf(term, &core).is_empty());
+        if term_closed {
+            wf_violations += usize::from(!check_assuming_closed_term(term, &core).is_empty());
+        }
         if core.vb.is_none()
             && core.path.last() == Some(&Dir::A)
             && core.d == Vert::U
@@ -733,11 +761,49 @@ fn validate_inner(
         }
     }
 
-    let mut incoming: HashMap<usize, Vec<(usize, &str)>> = HashMap::default();
+    /// Flat per-target incoming-source tracker for range-disjointness:
+    /// a target violates range-disjointness iff it has >1 distinct source
+    /// and is NOT the exact 2-source `fire-h` pair (with all incoming rows
+    /// labeled `fire-h`).
+    #[derive(Clone, Copy)]
+    enum TargetIn {
+        None,
+        One { s0: usize, all_h: bool },
+        TwoH { s0: usize, s1: usize },
+        Violated,
+    }
+    let mut incoming = vec![TargetIn::None; carrier.order.len()];
     let mut adapter_errors = 0usize;
-    for (source, rows) in &carrier.columns {
+    for &(source, ref rows) in &carrier.columns {
         for (_, rule, target) in rows {
-            incoming.entry(*target).or_default().push((*source, rule));
+            let is_h = rule.as_ref() == "fire-h";
+            let slot = &mut incoming[*target];
+            *slot = match *slot {
+                TargetIn::None => TargetIn::One {
+                    s0: source,
+                    all_h: is_h,
+                },
+                TargetIn::One { s0, all_h } => {
+                    if source == s0 {
+                        TargetIn::One {
+                            s0,
+                            all_h: all_h && is_h,
+                        }
+                    } else if all_h && is_h {
+                        TargetIn::TwoH { s0, s1: source }
+                    } else {
+                        TargetIn::Violated
+                    }
+                }
+                TargetIn::TwoH { s0, s1 } => {
+                    if (source == s0 || source == s1) && is_h {
+                        TargetIn::TwoH { s0, s1 }
+                    } else {
+                        TargetIn::Violated
+                    }
+                }
+                TargetIn::Violated => TargetIn::Violated,
+            };
             adapter_errors += usize::from(matches!(
                 rule.as_ref(),
                 "error-pop-err"
@@ -748,12 +814,8 @@ fn validate_inner(
         }
     }
     let range_violations = incoming
-        .values()
-        .filter(|rows| {
-            let sources: HashSet<_> = rows.iter().map(|(source, _)| *source).collect();
-            sources.len() > 1
-                && !(sources.len() == 2 && rows.iter().all(|(_, rule)| *rule == "fire-h"))
-        })
+        .iter()
+        .filter(|s| matches!(s, TargetIn::Violated))
         .count();
     let semantic_error_terminal_states = carrier
         .order
@@ -820,23 +882,26 @@ fn validate_inner(
             || rust_wire_digest(&carrier.order),
         )
     });
-    Ok(AdmissionReport {
-        certified,
-        basis: carrier.order.len(),
-        wf_violations,
-        transparency_violations,
-        vacuous_positions,
-        vacuous_keys,
-        range_violations,
-        adapter_errors,
-        semantic_error_terminal_states,
-        output_violations,
-        pure_output_mismatch,
-        nonunit: gram.nonunit,
-        nonorthogonal: gram.nonorthogonal,
-        rri_violations,
-        rust_wire_digest: rust_wire_digest.unwrap_or_default(),
-    })
+    Ok((
+        AdmissionReport {
+            certified,
+            basis: carrier.order.len(),
+            wf_violations,
+            transparency_violations,
+            vacuous_positions,
+            vacuous_keys,
+            range_violations,
+            adapter_errors,
+            semantic_error_terminal_states,
+            output_violations,
+            pure_output_mismatch,
+            nonunit: gram.nonunit,
+            nonorthogonal: gram.nonorthogonal,
+            rri_violations,
+            rust_wire_digest: rust_wire_digest.unwrap_or_default(),
+        },
+        carrier,
+    ))
 }
 
 fn measured<T>(slot: Option<&mut Duration>, operation: impl FnOnce() -> T) -> T {
@@ -849,8 +914,8 @@ fn measured<T>(slot: Option<&mut Duration>, operation: impl FnOnce() -> T) -> T 
     result
 }
 
-fn pinned_candidates() -> &'static Vec<(Term, Option<CertEntries>)> {
-    static PINS: OnceLock<Vec<(Term, Option<CertEntries>)>> = OnceLock::new();
+fn pinned_candidates() -> &'static HashMap<Term, Option<CertEntries>> {
+    static PINS: OnceLock<HashMap<Term, Option<CertEntries>>> = OnceLock::new();
     PINS.get_or_init(|| {
         let fixtures = parse_fixtures(include_str!("admission_pins.qfx"))
             .expect("embedded admission pins are valid qalc-fixtures v1");
@@ -864,17 +929,14 @@ fn pinned_candidates() -> &'static Vec<(Term, Option<CertEntries>)> {
 }
 
 fn pinned_candidate(term: &Term) -> Option<Option<CertEntries>> {
-    pinned_candidates()
-        .iter()
-        .find(|(candidate, _)| candidate == term)
-        .map(|(_, certificate)| certificate.clone())
+    pinned_candidates().get(term).cloned()
 }
 
 /// Try the deterministic Gate-1 selector.  The result is total: every
 /// validation/resource failure is `None`, never an unchecked no-erasure
 /// certificate.
 pub fn try_admit_with_cap(term: &Term, state_cap: usize) -> Option<Gate1Admission> {
-    try_admit_with_cap_inner(term, state_cap, None, true)
+    try_admit_with_cap_inner(term, state_cap, None, true).map(|(a, _)| a)
 }
 
 /// Admission with explicit performance telemetry for population drivers.
@@ -884,7 +946,20 @@ pub fn try_admit_with_cap_profiled(
     state_cap: usize,
 ) -> (Option<Gate1Admission>, AdmissionTelemetry) {
     let mut telemetry = AdmissionTelemetry::default();
-    let admission = try_admit_with_cap_inner(term, state_cap, Some(&mut telemetry), true);
+    let admission =
+        try_admit_with_cap_inner(term, state_cap, Some(&mut telemetry), true).map(|(a, _)| a);
+    (admission, telemetry)
+}
+
+/// Population-driver variant that omits the local wire digest and returns the
+/// verified `NfCarrier` alongside the admission so census evolution can step
+/// directly on integer state IDs.
+pub(crate) fn try_admit_with_cap_profiled_with_carrier(
+    term: &Term,
+    state_cap: usize,
+) -> (Option<(Gate1Admission, NfCarrier)>, AdmissionTelemetry) {
+    let mut telemetry = AdmissionTelemetry::default();
+    let admission = try_admit_with_cap_inner(term, state_cap, Some(&mut telemetry), false);
     (admission, telemetry)
 }
 
@@ -895,7 +970,8 @@ pub(crate) fn try_admit_with_cap_profiled_without_digest(
     state_cap: usize,
 ) -> (Option<Gate1Admission>, AdmissionTelemetry) {
     let mut telemetry = AdmissionTelemetry::default();
-    let admission = try_admit_with_cap_inner(term, state_cap, Some(&mut telemetry), false);
+    let admission =
+        try_admit_with_cap_inner(term, state_cap, Some(&mut telemetry), false).map(|(a, _)| a);
     (admission, telemetry)
 }
 
@@ -904,7 +980,7 @@ fn try_admit_with_cap_inner(
     state_cap: usize,
     mut telemetry: Option<&mut AdmissionTelemetry>,
     with_digest: bool,
-) -> Option<Gate1Admission> {
+) -> Option<(Gate1Admission, NfCarrier)> {
     if !syntax_within_limit(term) || state_cap == 0 {
         return None;
     }
@@ -917,7 +993,7 @@ fn try_admit_with_cap_inner(
         candidates.push(None);
     }
     for candidate in candidates {
-        let Ok(report) = validate_inner(
+        let Ok((report, carrier)) = validate_with_carrier(
             term,
             candidate.as_ref(),
             state_cap,
@@ -927,12 +1003,15 @@ fn try_admit_with_cap_inner(
             continue;
         };
         if report.certified {
-            return Some(Gate1Admission {
-                certificate: candidate,
-                basis: report.basis,
-                rust_wire_digest: (!report.rust_wire_digest.is_empty())
-                    .then_some(report.rust_wire_digest),
-            });
+            return Some((
+                Gate1Admission {
+                    certificate: candidate,
+                    basis: report.basis,
+                    rust_wire_digest: (!report.rust_wire_digest.is_empty())
+                        .then_some(report.rust_wire_digest),
+                },
+                carrier,
+            ));
         }
     }
     None
@@ -946,7 +1025,8 @@ pub fn try_admit_probe_with_cap_profiled(
     term: &Term,
     state_cap: usize,
 ) -> (Option<Gate1Admission>, AdmissionTelemetry) {
-    try_admit_probe_with_cap_profiled_inner(term, state_cap, true)
+    let (res, telemetry) = try_admit_probe_with_cap_profiled_inner(term, state_cap, true);
+    (res.map(|(a, _)| a), telemetry)
 }
 
 /// Population-driver probe variant that omits the local wire digest.
@@ -954,6 +1034,16 @@ pub(crate) fn try_admit_probe_with_cap_profiled_without_digest(
     term: &Term,
     state_cap: usize,
 ) -> (Option<Gate1Admission>, AdmissionTelemetry) {
+    let (res, telemetry) = try_admit_probe_with_cap_profiled_inner(term, state_cap, false);
+    (res.map(|(a, _)| a), telemetry)
+}
+
+/// Population-driver probe variant that omits the local wire digest and returns
+/// the verified `NfCarrier` alongside an admitted sector.
+pub(crate) fn try_admit_probe_with_cap_profiled_with_carrier(
+    term: &Term,
+    state_cap: usize,
+) -> (Option<(Gate1Admission, NfCarrier)>, AdmissionTelemetry) {
     try_admit_probe_with_cap_profiled_inner(term, state_cap, false)
 }
 
@@ -961,13 +1051,13 @@ fn try_admit_probe_with_cap_profiled_inner(
     term: &Term,
     state_cap: usize,
     with_digest: bool,
-) -> (Option<Gate1Admission>, AdmissionTelemetry) {
+) -> (Option<(Gate1Admission, NfCarrier)>, AdmissionTelemetry) {
     if !syntax_within_limit(term) || state_cap == 0 {
         return (None, AdmissionTelemetry::default());
     }
     let candidate = pinned_candidate(term).unwrap_or(None);
     let mut telemetry = AdmissionTelemetry::default();
-    let report = validate_inner(
+    let report = validate_with_carrier(
         term,
         candidate.as_ref(),
         state_cap,
@@ -976,12 +1066,17 @@ fn try_admit_probe_with_cap_profiled_inner(
     );
     let admission = report
         .ok()
-        .filter(|report| report.certified)
-        .map(|report| Gate1Admission {
-            certificate: candidate,
-            basis: report.basis,
-            rust_wire_digest: (!report.rust_wire_digest.is_empty())
-                .then_some(report.rust_wire_digest),
+        .filter(|(report, _)| report.certified)
+        .map(|(report, carrier)| {
+            (
+                Gate1Admission {
+                    certificate: candidate,
+                    basis: report.basis,
+                    rust_wire_digest: (!report.rust_wire_digest.is_empty())
+                        .then_some(report.rust_wire_digest),
+                },
+                carrier,
+            )
         });
     (admission, telemetry)
 }

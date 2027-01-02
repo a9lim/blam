@@ -253,22 +253,33 @@ fn batch(cfg: &LadderCfg, path: &str) -> R<()> {
     // killed run keeps everything it finished. Order is completion
     // order; downstream analysis groups by content, not position.
     let counts = std::sync::Mutex::new((0u64, 0u64, 0u64));
-    terms.par_iter().for_each_init(
-        || (Pool::new(), Machine::new(), SizeSink::default()),
-        |(pool, vm, sink), bits| {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = rayon::current_num_threads().min(terms.len().max(1));
+    let rescue_keep = ((3usize << 30) / (12 * workers.max(1))).clamp(1 << 20, 1 << 24);
+    (0..workers).into_par_iter().for_each(|_| {
+        let mut pool = Pool::new();
+        let mut vm = Machine::with_keep(rescue_keep);
+        let mut sink = SizeSink::default();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&bits) = terms.get(i) else {
+                break;
+            };
             pool.clear();
             // Unreachable: `read_terms_file` parsed every line before the
             // pool was built (args.rs, preflight).
             let root = pool.decode_str(bits).expect("preflighted term line");
-            let o = ladder::adjudicate(cfg, pool, vm, root, sink);
+            let o = ladder::adjudicate(cfg, &pool, &mut vm, root, &mut sink);
             let line = verdict_line(bits, &o, sink.0);
-            let mut c = counts.lock().unwrap();
-            match o.verdict {
-                Verdict::Halt { .. } => c.0 += 1,
-                Verdict::Diverge => c.1 += 1,
-                Verdict::Unknown(_) => c.2 += 1,
-            }
-            let done = c.0 + c.1 + c.2;
+            let done = {
+                let mut c = counts.lock().unwrap();
+                match o.verdict {
+                    Verdict::Halt { .. } => c.0 += 1,
+                    Verdict::Diverge => c.1 += 1,
+                    Verdict::Unknown(_) => c.2 += 1,
+                }
+                c.0 + c.1 + c.2
+            };
             println!("{line}");
             if done.is_multiple_of(100) {
                 eprintln!(
@@ -277,8 +288,8 @@ fn batch(cfg: &LadderCfg, path: &str) -> R<()> {
                     t0.elapsed().as_secs_f64()
                 );
             }
-        },
-    );
+        }
+    });
     let (h, d, u) = *counts.lock().unwrap();
     eprintln!(
         "adjudicated {} terms: {h} halt, {d} diverge, {u} unknown ({:.1}s)",

@@ -29,11 +29,11 @@ charged on a shared work meter); every quantum amplitude is exact
 cargo install blam                     # the `blam` command
 cargo install blam --features lab      # …plus the research subcommands
 cargo add blam                         # the library (no binary)
-cargo add blam --no-default-features   # engines only — one dependency, im-rc
+cargo add blam --no-default-features   # engines only — zero dependencies
 ```
 
 The default `cli` feature carries the binary and owns the rayon
-dependency; the library engines need nothing but `im-rc`. The non-default
+dependency; the library engines have zero external dependencies. The non-default
 `lab` feature adds research instruments (`lab::*`), the untrusted
 certificate-discovery surface, and the subcommands built on them.
 
@@ -136,7 +136,7 @@ proven.
   against Tromp's 178 and 190, and Lean proves all four universal
   ([interpreter](docs/classical/self-interpreter/interpreter.md)). The full
   research record behind these results is at tag `selfint-record-2026-11-25`.
-- **The rest of tromp/AIT** ([golf](docs/classical/golf.md), sent upstream as
+- **The rest of tromp/AIT** ([golf](docs/classical/golf.md), merged upstream as
   [tromp/AIT#13](https://github.com/tromp/AIT/pull/13)): 39 programs shrink by
   1,142 bits in all. The IOCCC BLC8 universal machine goes from 43 bytes to 38
   (strict) and 36 (non-strict), the bytewise BLC2 machine from 500 to 390
@@ -425,8 +425,8 @@ extension.
   pinned to its wire bits by a kernel-checked encoding.
 - CI runs on `main` and pull requests into it. It checks formatting, Clippy
   and rustdoc with warnings denied; runs the release test suite with
-  `--all-features`, the no-lab dispatcher test under default features, and an
-  im-rc-only build check; and diffs a census spot-check through 32 bits
+  `--all-features`, the no-lab dispatcher test under default features, and a
+  zero-dependency library build check (`--no-default-features`); and diffs a census spot-check through 32 bits
   against the canonical table, where drift in a fate column, max|nf| or the β
   total fails. Path-scoped workflows kernel-check the Lean certificates and
   exact bounds, check the qALC fixtures, and check the `ref/AIT` fork's

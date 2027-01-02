@@ -52,11 +52,16 @@ fn church_bit(zero: bool) -> Term {
     lam(lam(var(if zero { 2 } else { 1 })))
 }
 
-/// ⌜p⌝: Church-pair list of the wire bits, FALSE tail. Every cell is closed.
-fn quote(p: &Term) -> Term {
-    let mut list = church_bit(false);
-    for b in p.to_bits().bytes().rev() {
-        list = lam(app(app(var(1), church_bit(b == b'0')), list));
+/// ⌜p⌝ directly from packed `(enc, len)`: Church-pair list of wire bits,
+/// FALSE tail, sharing the two Church bit terms via `Rc::clone`.
+fn quote_packed(enc: u64, len: u8, c0: &Term, c1: &Term) -> Term {
+    let mut list = c1.clone();
+    for i in 0..len {
+        let is_zero = (enc >> i) & 1 == 0;
+        list = lam(app(
+            app(var(1), if is_zero { c0.clone() } else { c1.clone() }),
+            list,
+        ));
     }
     list
 }
@@ -118,6 +123,90 @@ fn nf_check(src: &str, eq: &Term, pool: &mut Pool, vm: &mut Machine) -> Outcome 
             }
         }
         Err(_) => Outcome::Mismatch(format!("{src}: interpreted NF ran out of fuel")),
+    }
+}
+
+fn quote(p: &Term) -> Term {
+    let c0 = church_bit(true);
+    let c1 = church_bit(false);
+    let mut list = c1.clone();
+    for b in p.to_bits().bytes().rev() {
+        list = lam(app(
+            app(var(1), if b == b'0' { c0.clone() } else { c1.clone() }),
+            list,
+        ));
+    }
+    list
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_packed(
+    enc: u64,
+    len: u8,
+    eq: &Term,
+    c0: &Term,
+    c1: &Term,
+    pool: &mut qvm::Pool,
+    m: &mut qvm::Machine,
+    fast: &mut Vec<Leaf>,
+    direct_budget: &QBudget,
+    interp_budget: &QBudget,
+) -> Outcome {
+    // Fast diverger pre-check on qvm: by qvm/qeval β-lockstep, a direct run
+    // that hits `beta` fuel on qvm also hits `beta` fuel in qeval and is
+    // skipped; checking it on qvm avoids burning 4,096 Rc steps on divergers.
+    let qprog = qvm::QProgram::from_enumerated(enc, len, None, &FROZEN);
+    fast.clear();
+    m.run_into_with(pool, &qprog, direct_budget, fast);
+    if fast
+        .iter()
+        .any(|l| matches!(l.fate, Fate::Unknown) && l.steps >= direct_budget.beta)
+    {
+        return Outcome::Skipped;
+    }
+    let p = parse_all(&enc_to_string(enc, len)).expect("closed program");
+    let direct = qeval::run_traced(qeval::apply_signature(&p, &FROZEN), direct_budget);
+    if !resolved(&direct) {
+        return Outcome::Skipped;
+    }
+    let interp_term = app(eq.clone(), quote_packed(enc, len, c0, c1));
+    let interp = qeval::run_traced(qeval::apply_signature(&interp_term, &FROZEN), interp_budget);
+    if !resolved(&interp) {
+        return Outcome::Mismatch(format!(
+            "{}: interpreted run unresolved at interp budget",
+            enc_to_string(enc, len)
+        ));
+    }
+    if !traces_match(&direct, &interp) {
+        return Outcome::Mismatch(format!(
+            "{}: trace mismatch ({} direct leaves, {} interpreted)",
+            enc_to_string(enc, len),
+            direct.len(),
+            interp.len()
+        ));
+    }
+    // Independence: the interpreted run through the fast path must reproduce
+    // qeval's interpreted leaves exactly.
+    pool.clear();
+    let root = pool.from_term(&interp_term);
+    let sig = pool.apply_signature(root, &FROZEN);
+    fast.clear();
+    let fast_budget = QBudget {
+        trans: 1 << 28,
+        ..*interp_budget
+    };
+    m.run_into(pool, sig, &fast_budget, fast);
+    let interp_ok =
+        fast.len() == interp.len() && fast.iter().zip(&interp).all(|(f, (i, _))| f == i);
+    if !interp_ok {
+        return Outcome::Mismatch(format!(
+            "{}: qvm interpreted run disagrees with qeval",
+            enc_to_string(enc, len)
+        ));
+    }
+    Outcome::Verified {
+        direct_steps: direct.iter().map(|(l, _)| l.steps).sum(),
+        interp_steps: interp.iter().map(|(l, _)| l.steps).sum(),
     }
 }
 
@@ -226,32 +315,73 @@ pub fn run(argv: &[String]) -> R<()> {
     let mut mismatches = Vec::new();
     if run_quantum {
         let t0 = Instant::now();
-        // Term is Rc-based (not Send): rebuild E_q once per rayon worker.
-        let outcomes: Vec<Outcome> = programs
-            .par_iter()
-            .map_init(eq_term, |eq, &(enc, len)| {
-                check(&enc_to_string(enc, len), eq, &direct_budget, &interp_budget)
-            })
-            .collect();
+        // Schedule programs in reverse order via an atomic counter so size-24
+        // divergers and high-stuttering programs start immediately rather than
+        // straggling at the tail, and run WITNESS45 concurrently alongside.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = rayon::current_num_threads().min(programs.len().max(1));
+        let (outcomes, witness_outcome) = rayon::join(
+            || {
+                let parts: Vec<Vec<Outcome>> = (0..workers)
+                    .into_par_iter()
+                    .map(|_| {
+                        let eq = eq_term();
+                        let c0 = church_bit(true);
+                        let c1 = church_bit(false);
+                        let mut pool = qvm::Pool::new();
+                        let mut m = qvm::Machine::new();
+                        let mut fast = Vec::new();
+                        let mut out = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= programs.len() {
+                                break;
+                            }
+                            let (enc, len) = programs[programs.len() - 1 - k];
+                            out.push(check_packed(
+                                enc,
+                                len,
+                                &eq,
+                                &c0,
+                                &c1,
+                                &mut pool,
+                                &mut m,
+                                &mut fast,
+                                &direct_budget,
+                                &interp_budget,
+                            ));
+                        }
+                        out
+                    })
+                    .collect();
+                parts
+            },
+            || {
+                let eq_w = eq_term();
+                check(WITNESS45, &eq_w, &direct_budget, &interp_budget)
+            },
+        );
 
         let mut verified = 0u64;
         let mut skipped = 0u64;
         let (mut ratio_max, mut dsum, mut isum) = (0f64, 0u64, 0u64);
-        for o in &outcomes {
-            match o {
-                Outcome::Skipped => skipped += 1,
-                Outcome::Verified {
-                    direct_steps,
-                    interp_steps,
-                } => {
-                    verified += 1;
-                    dsum += direct_steps;
-                    isum += interp_steps;
-                    if *direct_steps > 0 {
-                        ratio_max = ratio_max.max(*interp_steps as f64 / *direct_steps as f64);
+        for part in &outcomes {
+            for o in part {
+                match o {
+                    Outcome::Skipped => skipped += 1,
+                    Outcome::Verified {
+                        direct_steps,
+                        interp_steps,
+                    } => {
+                        verified += 1;
+                        dsum += direct_steps;
+                        isum += interp_steps;
+                        if *direct_steps > 0 {
+                            ratio_max = ratio_max.max(*interp_steps as f64 / *direct_steps as f64);
+                        }
                     }
+                    Outcome::Mismatch(m) => mismatches.push(m.clone()),
                 }
-                Outcome::Mismatch(m) => mismatches.push(m.clone()),
             }
         }
 
@@ -269,7 +399,7 @@ pub fn run(argv: &[String]) -> R<()> {
         }
 
         // Flagship: the 45-bit first-nondyadic-leaves witness, interpreted.
-        match check(WITNESS45, &eq, &direct_budget, &interp_budget) {
+        match witness_outcome {
             Outcome::Verified {
                 direct_steps,
                 interp_steps,

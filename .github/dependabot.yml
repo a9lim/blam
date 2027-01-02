@@ -8,9 +8,9 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # Only two runtime crates (im-rc, rayon), both load-bearing for the
-  # engine's measured performance — bumps should arrive as PRs that run
-  # the full bar (tests + census spot-check), never silently.
+  # Only one runtime crate (rayon), load-bearing for the driver's measured
+  # performance — bumps should arrive as PRs that run the full bar
+  # (tests + census spot-check), never silently.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:

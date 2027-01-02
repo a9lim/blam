@@ -53,9 +53,87 @@ fn short_circuits() -> Vec<Circuit> {
     out
 }
 
-fn merge(
-    out: &mut HashMap<(NfState, Vec<String>), Amp>,
-    key: (NfState, Vec<String>),
+/// Persistent rule-history node for `evolve_paths_to_halt` (O(1) extend and
+/// O(1) hash instead of cloning & SipHashing `Vec<String>` of length ~1,800
+/// on every branch step).
+#[derive(Clone)]
+struct RuleNode {
+    prev: Option<std::rc::Rc<RuleNode>>,
+    rule: std::borrow::Cow<'static, str>,
+    len: usize,
+    hash: u64,
+}
+
+#[derive(Clone)]
+struct RuleHist(Option<std::rc::Rc<RuleNode>>);
+
+impl RuleHist {
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn push(&self, rule: std::borrow::Cow<'static, str>) -> Self {
+        let prev_hash = self.0.as_ref().map_or(0x9E37_79B9_7F4A_7C15, |n| n.hash);
+        let prev_len = self.0.as_ref().map_or(0, |n| n.len);
+        let mut h = prev_hash;
+        for &b in rule.as_bytes() {
+            h = (h.rotate_left(7) ^ u64::from(b)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
+        Self(Some(std::rc::Rc::new(RuleNode {
+            prev: self.0.clone(),
+            rule,
+            len: prev_len + 1,
+            hash: h ^ (h >> 31),
+        })))
+    }
+
+    fn to_vec(&self) -> Vec<String> {
+        let len = self.0.as_ref().map_or(0, |n| n.len);
+        let mut out = Vec::with_capacity(len);
+        let mut cur = self.0.as_deref();
+        while let Some(n) = cur {
+            out.push(n.rule.as_ref().to_owned());
+            cur = n.prev.as_deref();
+        }
+        out.reverse();
+        out
+    }
+}
+
+impl PartialEq for RuleHist {
+    fn eq(&self, other: &Self) -> bool {
+        let mut a = self.0.as_ref();
+        let mut b = other.0.as_ref();
+        loop {
+            match (a, b) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    if std::rc::Rc::ptr_eq(x, y) {
+                        return true;
+                    }
+                    if x.hash != y.hash || x.len != y.len || x.rule != y.rule {
+                        return false;
+                    }
+                    a = x.prev.as_ref();
+                    b = y.prev.as_ref();
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Eq for RuleHist {}
+
+impl std::hash::Hash for RuleHist {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.as_ref().map_or(0, |n| n.hash));
+    }
+}
+
+fn merge_hist(
+    out: &mut HashMap<(NfState, RuleHist), Amp>,
+    key: (NfState, RuleHist),
     contribution: Amp,
 ) {
     let value = out.entry(key).or_insert(Amp::ZERO);
@@ -65,16 +143,15 @@ fn merge(
 fn step_paths(
     term: &Term,
     certificate: &CertEntries,
-    distribution: HashMap<(NfState, Vec<String>), Amp>,
-) -> HashMap<(NfState, Vec<String>), Amp> {
-    let mut out = HashMap::new();
+    distribution: HashMap<(NfState, RuleHist), Amp>,
+) -> HashMap<(NfState, RuleHist), Amp> {
+    let mut out = HashMap::with_capacity(distribution.len());
     for ((state, rows), amplitude) in distribution {
         for row in nf_step_with(MachineKind::Gate2, term, &state, Some(certificate)) {
             let coefficient = edge_coefficient(row.sign, row.dk, &row.rule).unwrap();
             let contribution = amplitude.mul(coefficient).unwrap();
-            let mut history = rows.clone();
-            history.push(row.rule.into_owned());
-            merge(&mut out, (row.state, history), contribution);
+            let history = rows.push(row.rule);
+            merge_hist(&mut out, (row.state, history), contribution);
         }
     }
     out.retain(|_, amplitude| !amplitude.is_zero());
@@ -331,7 +408,7 @@ fn input_cut(
     compiled: &blam::qalc::compiler::Compiled,
     certificate: &CertEntries,
 ) -> (u64, HashMap<Vec<u8>, NfState>) {
-    let mut distribution = HashMap::from([((nf_init(), Vec::new()), Amp::ONE)]);
+    let mut distribution = HashMap::from([((nf_init(), RuleHist::empty()), Amp::ONE)]);
     let mut time = 0;
     while !distribution
         .keys()
@@ -360,7 +437,7 @@ fn input_cut(
     let mut states = HashMap::new();
     let mut skeleton = None;
     for ((state, rows), amplitude) in distribution {
-        assert_eq!(rows, expected_rows, "literal preparation row word");
+        assert_eq!(rows.to_vec(), expected_rows, "literal preparation row word");
         assert_eq!(amplitude, expected_amplitude, "preparation amplitude");
         let word = input_word(compiled, &state);
         assert!(
@@ -486,7 +563,7 @@ fn evolve_paths_to_halt(
     certificate: &CertEntries,
     start: NfState,
 ) -> (u64, HashMap<(NfState, Vec<String>), Amp>) {
-    let mut distribution = HashMap::from([((start, Vec::new()), Amp::ONE)]);
+    let mut distribution = HashMap::from([((start, RuleHist::empty()), Amp::ONE)]);
     for time in 0..10_000u64 {
         let terminal = distribution
             .keys()
@@ -494,7 +571,11 @@ fn evolve_paths_to_halt(
             .count();
         if terminal > 0 {
             assert_eq!(terminal, distribution.len(), "early terminal branch");
-            return (time, distribution);
+            let materialized = distribution
+                .into_iter()
+                .map(|((s, h), a)| ((s, h.to_vec()), a))
+                .collect();
+            return (time, materialized);
         }
         distribution = step_paths(&compiled.term, certificate, distribution);
     }

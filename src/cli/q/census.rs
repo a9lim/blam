@@ -34,9 +34,12 @@
 //! unrelated engines.
 
 use crate::args::{self, Args, R};
-use blam::blc::enumerate::{interleave_tasks, run_task, split_tasks};
+use blam::blc::enumerate::{
+    interleave_tasks, run_task, run_task_pruned, split_tasks, PrefixAction, PrunedEvent,
+    SubtreeCounts,
+};
 use blam::blc::wire::enc_to_string as enc_str;
-use blam::quantum::machine::{Machine as QMachine, Pool, QProgram};
+use blam::quantum::machine::{check_prefix, Machine as QMachine, Pool, PrefixVerdict, QProgram};
 use blam::quantum::scalar::{is_dyadic, Dw, ExactSum};
 use blam::quantum::sig::FROZEN;
 use blam::quantum::{Budget as QBudget, Capacity, ErrKind, Fate, Prim};
@@ -305,28 +308,116 @@ fn cap_idx(c: Capacity) -> usize {
     }
 }
 
-fn sweep_one(
-    pool: &mut Pool,
-    m: &mut QMachine,
-    leaves: &mut Vec<blam::quantum::Leaf>,
-    prog: &QProgram,
+/// Per-fold unit-mass counters at fixed size `n`, flushed once into `Tally`
+/// so >99% of leaves (whose mass is `Some(Dw::ONE)`) skip `div_pow2` +
+/// `ExactSum::add` per leaf.
+#[derive(Default)]
+struct UnitBatch {
+    omega: u64,
+    err: u64,
+    unk: u64,
+    cap: u64,
+    sect: [u64; SECT],
+    m1_diag: [u64; 2],
+    m2_diag: [u64; 4],
+}
+
+impl UnitBatch {
+    fn flush(self, n: u32, t: &mut Tally) {
+        let add_cnt = |dst: &mut ExactSum, c: u64| {
+            if c != 0 {
+                let d = Dw {
+                    a: i128::from(c),
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    k: 0,
+                }
+                .div_pow2(n);
+                dst.add(d);
+            }
+        };
+        add_cnt(&mut t.omega, self.omega);
+        add_cnt(&mut t.err_mass, self.err);
+        add_cnt(&mut t.unk_mass, self.unk);
+        add_cnt(&mut t.cap_mass, self.cap);
+        for s in 0..SECT {
+            add_cnt(&mut t.sect_mass[s], self.sect[s]);
+        }
+        add_cnt(&mut t.m1[0], self.m1_diag[0]);
+        add_cnt(&mut t.m1[3], self.m1_diag[1]);
+        for i in 0..4 {
+            add_cnt(&mut t.m2[i * 4 + i], self.m2_diag[i]);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn record_leaves(
+    enc: u64,
+    len: u8,
+    max_steps: u64,
+    max_trans: u64,
     budget: &QBudget,
+    leaves: &[blam::quantum::Leaf],
     t: &mut Tally,
+    batch: &mut UnitBatch,
+    collect_unknowns: bool,
 ) {
-    let (enc, len) = (prog.enc(), prog.len_bits());
-    // The shared per-program step: run, plus the mass-conservation
-    // battery every quantum sweep owes (cli/q/sweep.rs).
-    let max_steps = run_and_check(m, pool, prog, budget, leaves);
     let n = len as u32;
     t.programs += 1;
     t.leaves += leaves.len() as u64;
     t.max_leaves = t.max_leaves.max(leaves.len() as u64);
-    t.max_trans = t.max_trans.max(m.max_trans);
+    t.max_trans = t.max_trans.max(max_trans);
     t.max_steps = t.max_steps.max(max_steps);
+
+    // Hot path (>99% of census programs): single leaf with unit mass.
+    if leaves.len() == 1 {
+        let leaf = &leaves[0];
+        if leaf.mass == Some(Dw::ONE) {
+            match &leaf.fate {
+                Fate::Err(k) => {
+                    t.err_n[err_idx(*k)] += 1;
+                    batch.err += 1;
+                    return;
+                }
+                Fate::Halt(store) => {
+                    t.halt_n += 1;
+                    let live = store.live_count();
+                    t.max_live = t.max_live.max(live);
+                    let s = live.min(SECT - 1);
+                    t.sect_n[s] += 1;
+                    batch.omega += 1;
+                    batch.sect[s] += 1;
+                    if live == 1 || live == 2 {
+                        record_sector_op(live, n, true, store, t, batch);
+                    }
+                    return;
+                }
+                Fate::Unknown => {
+                    t.unk_n += 1;
+                    if leaf.steps < budget.beta {
+                        t.unk_by_trans += 1;
+                    }
+                    batch.unk += 1;
+                    if collect_unknowns {
+                        t.unknowns.push((enc, len));
+                    }
+                    return;
+                }
+                Fate::Capacity(c) => {
+                    t.cap_n[cap_idx(*c)] += 1;
+                    batch.cap += 1;
+                    return;
+                }
+            }
+        }
+    }
 
     let mut kinds = [false; 4]; // halt, err, unk, cap seen
     for leaf in leaves.iter() {
-        let w = leaf.mass.and_then(|x| x.div_pow2(n));
+        let is_unit = leaf.mass == Some(Dw::ONE);
         if leaf.mass.is_none() {
             t.none_mass_n += 1;
         }
@@ -334,33 +425,24 @@ fn sweep_one(
             Fate::Halt(store) => {
                 kinds[0] = true;
                 t.halt_n += 1;
-                t.omega.add(w);
                 let live = store.live_count();
                 t.max_live = t.max_live.max(live);
                 let s = live.min(SECT - 1);
                 t.sect_n[s] += 1;
-                t.sect_mass[s].add(w);
-                // Sector operator accumulation: M^(k) += v v† / 2^n, exact.
+                if is_unit {
+                    batch.omega += 1;
+                    batch.sect[s] += 1;
+                } else {
+                    let w = leaf.mass.and_then(|x| x.div_pow2(n));
+                    t.omega.add(w);
+                    t.sect_mass[s].add(w);
+                }
                 if live == 1 || live == 2 {
-                    let dim = 1 << live;
-                    let acc: &mut [ExactSum] = if live == 1 { &mut t.m1 } else { &mut t.m2 };
-                    for i in 0..dim {
-                        for j in 0..dim {
-                            let x = store.amps()[j]
-                                .conj()
-                                .and_then(|cj| store.amps()[i].mul(cj))
-                                .and_then(|y| y.div_pow2(n));
-                            acc[i * dim + j].add(x);
-                        }
-                    }
+                    record_sector_op(live, n, is_unit, store, t, batch);
                 }
                 if let Some(mv) = leaf.mass {
-                    if !is_dyadic(mv) {
+                    if mv != Dw::ONE && !is_dyadic(mv) {
                         t.nondyadic += 1;
-                        // The merge keeps the smaller witness, so each
-                        // fold must too: a fold's *first* witness need not
-                        // be its least, and the reported one would then
-                        // depend on the task partition.
                         let key = (len, enc);
                         t.first_nondyadic = Some(t.first_nondyadic.map_or(key, |w| w.min(key)));
                     }
@@ -369,7 +451,11 @@ fn sweep_one(
             Fate::Err(k) => {
                 kinds[1] = true;
                 t.err_n[err_idx(*k)] += 1;
-                t.err_mass.add(w);
+                if is_unit {
+                    batch.err += 1;
+                } else {
+                    t.err_mass.add(leaf.mass.and_then(|x| x.div_pow2(n)));
+                }
             }
             Fate::Unknown => {
                 kinds[2] = true;
@@ -377,16 +463,24 @@ fn sweep_one(
                 if leaf.steps < budget.beta {
                     t.unk_by_trans += 1;
                 }
-                t.unk_mass.add(w);
+                if is_unit {
+                    batch.unk += 1;
+                } else {
+                    t.unk_mass.add(leaf.mass.and_then(|x| x.div_pow2(n)));
+                }
             }
             Fate::Capacity(c) => {
                 kinds[3] = true;
                 t.cap_n[cap_idx(*c)] += 1;
-                t.cap_mass.add(w);
+                if is_unit {
+                    batch.cap += 1;
+                } else {
+                    t.cap_mass.add(leaf.mass.and_then(|x| x.div_pow2(n)));
+                }
             }
         }
     }
-    if kinds[2] {
+    if kinds[2] && collect_unknowns {
         t.unknowns.push((enc, len));
     }
     if leaves.len() > 1 {
@@ -395,6 +489,47 @@ fn sweep_one(
             t.fate_div += 1;
             let key = (len, enc);
             t.first_fate_div = Some(t.first_fate_div.map_or(key, |w| w.min(key)));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_sector_op(
+    live: usize,
+    n: u32,
+    is_unit: bool,
+    store: &blam::quantum::Store,
+    t: &mut Tally,
+    batch: &mut UnitBatch,
+) {
+    let amps = store.amps();
+    if is_unit && amps.iter().filter(|a| !a.is_zero()).count() == 1 {
+        let idx = amps.iter().position(|a| !a.is_zero()).unwrap();
+        if live == 1 {
+            batch.m1_diag[idx] += 1;
+        } else {
+            batch.m2_diag[idx] += 1;
+        }
+        return;
+    }
+    let dim = 1 << live;
+    let acc: &mut [ExactSum] = if live == 1 { &mut t.m1 } else { &mut t.m2 };
+    for i in 0..dim {
+        let ai = amps[i];
+        if ai.is_zero() {
+            continue;
+        }
+        for j in 0..dim {
+            let aj = amps[j];
+            if aj.is_zero() {
+                continue;
+            }
+            let x = aj
+                .conj()
+                .and_then(|cj| ai.mul(cj))
+                .and_then(|y| y.div_pow2(n));
+            acc[i * dim + j].add(x);
         }
     }
 }
@@ -734,22 +869,209 @@ pub fn run(argv: &[String]) -> R<()> {
             None => nthreads * 32,
         };
         let tasks = interleave_tasks(split_tasks(n, target));
+        let counts = SubtreeCounts::new(n);
+        let collect_unknowns = dump.is_some() || ckpt.is_some();
         let run_slice = |slice: &[blam::blc::enumerate::GenTask]| -> Tally {
-            slice
+            let use_split = budget.beta > 24 && budget.trans > 512;
+            let fast_budget = QBudget {
+                beta: 24,
+                trans: 512,
+                ..budget
+            };
+            let phase_a_budget = if use_split { &fast_budget } else { &budget };
+            let can_prune = cond_k.is_none();
+            let (fast, survivors) = slice
                 .par_iter()
                 .fold(
-                    || (Pool::new(), QMachine::new(), Vec::new(), Tally::new()),
-                    |(mut pool, mut m, mut leaves, mut t), task| {
-                        run_task(task, &mut |enc, len| {
-                            let prog = QProgram::new(enc, len, cond_k, &sig)
-                                .expect("enumerator emits valid terms");
-                            sweep_one(&mut pool, &mut m, &mut leaves, &prog, &budget, &mut t);
-                        });
-                        (pool, m, leaves, t)
+                    || {
+                        (
+                            Pool::new(),
+                            QMachine::new(),
+                            Vec::new(),
+                            Tally::new(),
+                            UnitBatch::default(),
+                            Vec::new(),
+                        )
+                    },
+                    |(mut pool, mut m, mut leaves, mut t, mut batch, mut surv), task| {
+                        let mut handle_term = |enc: u64, len: u8, try_prefix: bool| {
+                            let prog = QProgram::from_enumerated(enc, len, cond_k, &sig);
+                            if use_split {
+                                let max_steps = crate::q::sweep::run_and_check_opts(
+                                    &mut m,
+                                    &mut pool,
+                                    &prog,
+                                    &fast_budget,
+                                    &mut leaves,
+                                    try_prefix,
+                                );
+                                if leaves.iter().any(|l| matches!(l.fate, Fate::Unknown)) {
+                                    surv.push((enc, len));
+                                } else {
+                                    record_leaves(
+                                        enc,
+                                        len,
+                                        max_steps,
+                                        m.max_trans,
+                                        &budget,
+                                        &leaves,
+                                        &mut t,
+                                        &mut batch,
+                                        collect_unknowns,
+                                    );
+                                }
+                            } else {
+                                let max_steps = crate::q::sweep::run_and_check_opts(
+                                    &mut m,
+                                    &mut pool,
+                                    &prog,
+                                    &budget,
+                                    &mut leaves,
+                                    try_prefix,
+                                );
+                                record_leaves(
+                                    enc,
+                                    len,
+                                    max_steps,
+                                    m.max_trans,
+                                    &budget,
+                                    &leaves,
+                                    &mut t,
+                                    &mut batch,
+                                    collect_unknowns,
+                                );
+                            }
+                        };
+                        if can_prune {
+                            run_task_pruned(
+                                task,
+                                &counts,
+                                &mut |acc, len| match check_prefix(acc, len, &sig, phase_a_budget) {
+                                    PrefixVerdict::Decided(err, steps, trans) => {
+                                        PrefixAction::Prune((err, steps, trans))
+                                    }
+                                    PrefixVerdict::NeedMoreBits => PrefixAction::Continue,
+                                    PrefixVerdict::Unprunable => PrefixAction::Raw,
+                                },
+                                &mut |ev| match ev {
+                                    PrunedEvent::Pruned((err, steps, max_trans), cnt) => {
+                                        t.programs += cnt;
+                                        t.leaves += cnt;
+                                        t.max_leaves = t.max_leaves.max(1);
+                                        t.max_trans = t.max_trans.max(max_trans);
+                                        t.max_steps = t.max_steps.max(steps);
+                                        t.err_n[err_idx(err)] += cnt;
+                                        batch.err += cnt;
+                                    }
+                                    PrunedEvent::Term(enc, len) => {
+                                        let prog =
+                                            QProgram::from_enumerated(enc, len, cond_k, &sig);
+                                        if use_split {
+                                            let max_steps = crate::q::sweep::run_and_check_opts(
+                                                &mut m,
+                                                &mut pool,
+                                                &prog,
+                                                &fast_budget,
+                                                &mut leaves,
+                                                false,
+                                            );
+                                            if leaves
+                                                .iter()
+                                                .any(|l| matches!(l.fate, Fate::Unknown))
+                                            {
+                                                surv.push((enc, len));
+                                            } else {
+                                                record_leaves(
+                                                    enc,
+                                                    len,
+                                                    max_steps,
+                                                    m.max_trans,
+                                                    &budget,
+                                                    &leaves,
+                                                    &mut t,
+                                                    &mut batch,
+                                                    collect_unknowns,
+                                                );
+                                            }
+                                        } else {
+                                            let max_steps = crate::q::sweep::run_and_check_opts(
+                                                &mut m,
+                                                &mut pool,
+                                                &prog,
+                                                &budget,
+                                                &mut leaves,
+                                                false,
+                                            );
+                                            record_leaves(
+                                                enc,
+                                                len,
+                                                max_steps,
+                                                m.max_trans,
+                                                &budget,
+                                                &leaves,
+                                                &mut t,
+                                                &mut batch,
+                                                collect_unknowns,
+                                            );
+                                        }
+                                    }
+                                },
+                            );
+                        } else {
+                            run_task(task, &mut |enc, len| handle_term(enc, len, true));
+                        }
+                        (pool, m, leaves, t, batch, surv)
                     },
                 )
-                .map(|(_, _, _, t)| t)
-                .reduce(Tally::new, Tally::merge)
+                .map(|(_, _, _, mut t, batch, surv)| {
+                    batch.flush(n, &mut t);
+                    (t, surv)
+                })
+                .reduce(
+                    || (Tally::new(), Vec::new()),
+                    |(a, mut sa), (b, sb)| {
+                        sa.extend(sb);
+                        (a.merge(b), sa)
+                    },
+                );
+            if survivors.is_empty() {
+                return fast;
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = nthreads.min(survivors.len());
+            let slow = (0..workers)
+                .into_par_iter()
+                .map(|_| {
+                    let mut pool = Pool::new();
+                    let mut m = QMachine::new();
+                    let mut leaves = Vec::new();
+                    let mut t = Tally::new();
+                    let mut batch = UnitBatch::default();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(enc, len)) = survivors.get(i) else {
+                            break;
+                        };
+                        let prog = QProgram::from_enumerated(enc, len, cond_k, &sig);
+                        let max_steps =
+                            run_and_check(&mut m, &mut pool, &prog, &budget, &mut leaves);
+                        record_leaves(
+                            enc,
+                            len,
+                            max_steps,
+                            m.max_trans,
+                            &budget,
+                            &leaves,
+                            &mut t,
+                            &mut batch,
+                            collect_unknowns,
+                        );
+                    }
+                    batch.flush(n, &mut t);
+                    t
+                })
+                .reduce(Tally::new, Tally::merge);
+            fast.merge(slow)
         };
         let (mut tally, secs) = match &mut ckpt {
             Some(c) => {
@@ -788,17 +1110,21 @@ pub fn run(argv: &[String]) -> R<()> {
             tally.cap_n.iter().sum::<u64>(),
             tally.omega.re(),
         );
-        // Sorted per size: accumulation order is task order (split- and
-        // thread-count dependent); sorted output is machine-independent.
-        tally.unknowns.sort_unstable();
-        if ckpt.is_some() {
-            deferred_unknowns.extend(tally.unknowns.iter().copied());
-        } else if let Some(d) = dump.as_mut() {
-            // The file was truncated at run start, so this is THIS run's
-            // frontier. Appending unconditionally used to double the file
-            // on every rerun, and a stale mixed-size dump then fed
-            // `q skeleton` inflated tallies.
-            d.append(&tally.unknowns)?;
+        if collect_unknowns {
+            // Sorted per size: accumulation order is task order (split- and
+            // thread-count dependent); sorted output is machine-independent.
+            tally.unknowns.sort_unstable();
+            if ckpt.is_some() {
+                deferred_unknowns.extend(tally.unknowns.iter().copied());
+            } else if let Some(d) = dump.as_mut() {
+                // The file was truncated at run start, so this is THIS run's
+                // frontier. Appending unconditionally used to double the file
+                // on every rerun, and a stale mixed-size dump then fed
+                // `q skeleton` inflated tallies.
+                d.append(&tally.unknowns)?;
+            }
+            tally.unknowns.clear();
+            tally.unknowns.shrink_to_fit();
         }
         total = total.merge(tally.clone());
         rows.push((n, tally));

@@ -519,6 +519,40 @@ enum N {
     A(u32, u32),
 }
 
+/// Fast non-crypto hasher for `Arena`'s integer-keyed memo tables; iteration
+/// order is never observed.
+#[derive(Default)]
+struct ArenaHasher(u64);
+
+impl std::hash::Hasher for ArenaHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(7) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.0 = self.0.rotate_left(7) ^ u64::from(n);
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.0 = self.0.rotate_left(13) ^ u64::from(n);
+    }
+    #[inline]
+    fn write_i64(&mut self, n: i64) {
+        self.0 = self.0.rotate_left(13) ^ (n as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<ArenaHasher>>;
+
 /// A beam: candidate ids with their sizes, smallest first.
 type Beam = Rc<Vec<(u32, u64)>>;
 
@@ -526,11 +560,14 @@ type Beam = Rc<Vec<(u32, u64)>>;
 struct Arena {
     nodes: Vec<N>,
     size: Vec<u64>,
-    ids: HashMap<N, u32>,
-    occurs: HashMap<(u32, u32), bool>,
-    shift: HashMap<(u32, u32, u32), u32>,
-    subst: HashMap<(u32, u32, u32), u32>,
-    opt: HashMap<(i64, u32), Beam>,
+    /// Largest free 0-based variable index + 1 (0 = closed). Enables O(1)
+    /// early-out in `occurs`, `adjust`, and `subst` without polluting memos.
+    max_free: Vec<u32>,
+    ids: FastMap<N, u32>,
+    occurs: FastMap<(u32, u32), bool>,
+    shift: FastMap<(u32, u32, u32), u32>,
+    subst: FastMap<(u32, u32, u32), u32>,
+    opt: FastMap<(i64, u32), Beam>,
     width: usize,
     slack: u64,
 }
@@ -540,14 +577,21 @@ impl Arena {
         if let Some(&id) = self.ids.get(&n) {
             return id;
         }
-        let s = match n {
-            N::V(i) => u64::from(i) + 2,
-            N::L(b) => 2 + self.size[b as usize],
-            N::A(f, a) => 2 + self.size[f as usize] + self.size[a as usize],
+        let (s, mf) = match n {
+            N::V(i) => (u64::from(i) + 2, i + 1),
+            N::L(b) => (
+                2 + self.size[b as usize],
+                self.max_free[b as usize].saturating_sub(1),
+            ),
+            N::A(f, a) => (
+                2 + self.size[f as usize] + self.size[a as usize],
+                self.max_free[f as usize].max(self.max_free[a as usize]),
+            ),
         };
         let id = self.nodes.len() as u32;
         self.nodes.push(n);
         self.size.push(s);
+        self.max_free.push(mf);
         self.ids.insert(n, id);
         id
     }
@@ -629,6 +673,9 @@ impl Arena {
 
     /// `occurs n t`: is variable `n` (0-based, relative to `t`) free in `t`?
     fn occurs(&mut self, n: u32, t: u32) -> bool {
+        if self.max_free[t as usize] <= n {
+            return false;
+        }
         if let Some(&r) = self.occurs.get(&(n, t)) {
             return r;
         }
@@ -643,7 +690,7 @@ impl Arena {
 
     /// `adjust n e`: free variables of `e` at or above `n` move up by `o`.
     fn adjust(&mut self, n: u32, e: u32, o: u32) -> u32 {
-        if o == 0 {
+        if o == 0 || self.max_free[e as usize] <= n {
             return e;
         }
         if let Some(&r) = self.shift.get(&(n, e, o)) {
@@ -670,6 +717,9 @@ impl Arena {
     /// depth `o`) and close the gap. `x = None` is the η case, where the
     /// variable is known not to occur.
     fn subst(&mut self, o: u32, x: Option<u32>, t: u32) -> u32 {
+        if self.max_free[t as usize] <= o {
+            return t;
+        }
         let key = (o, x.unwrap_or(u32::MAX), t);
         if let Some(&r) = self.subst.get(&key) {
             return r;
@@ -722,11 +772,11 @@ impl Arena {
                 let mut cands: Vec<(u32, u64)> = Vec::new();
                 for &(f, fs) in funs.iter() {
                     for &(a, asz) in args.iter() {
-                        let tt = self.mk(N::A(f, a));
                         let ts = 2 + fs + asz;
                         match self.nodes[f as usize] {
                             N::L(body) => {
                                 if self.occurs(0, body) {
+                                    let tt = self.mk(N::A(f, a));
                                     cands.push((tt, ts));
                                 }
                                 let t2 = self.subst(0, Some(a), body);
@@ -739,7 +789,10 @@ impl Arena {
                                     cands.extend(self.opt(n2, t2).iter().copied());
                                 }
                             }
-                            _ => cands.push((tt, ts)),
+                            _ => {
+                                let tt = self.mk(N::A(f, a));
+                                cands.push((tt, ts));
+                            }
                         }
                     }
                 }

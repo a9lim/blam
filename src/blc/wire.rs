@@ -74,12 +74,14 @@ impl<I: Iterator<Item = bool>> Bits for I {
 }
 
 /// The low `len` bits of a word, read MSB-first — the enumerators'
-/// `(enc, len)` packing. Bits above `len` are never read. A variable's
-/// unary run is one `leading_ones` instead of a loop over bits; every
+/// `(enc, len)` packing. Bits above `len` are never read. Stored
+/// left-aligned so reading the next bit is a sign test and a variable's
+/// unary run is a bare `leading_ones` with no per-call shift setup; every
 /// census and sweep decode comes through here.
 pub(crate) struct Packed {
-    enc: u64,
-    /// Unread bits; the next one is bit `left − 1`.
+    /// Unread bits, left-aligned in the MSB end; bits below `left` are 0.
+    bits: u64,
+    /// Unread bit count (`0..=64`).
     left: u32,
 }
 
@@ -87,10 +89,9 @@ impl Packed {
     #[inline]
     pub(crate) fn new(enc: u64, len: u8) -> Packed {
         debug_assert!(len <= 64, "a u64 packs at most 64 bits");
-        Packed {
-            enc,
-            left: u32::from(len),
-        }
+        let left = u32::from(len);
+        let bits = if left == 0 { 0 } else { enc << (64 - left) };
+        Packed { bits, left }
     }
 }
 
@@ -100,8 +101,10 @@ impl Bits for Packed {
         if self.left == 0 {
             return None;
         }
+        let b = (self.bits as i64) < 0;
+        self.bits <<= 1;
         self.left -= 1;
-        Some(self.enc >> self.left & 1 == 1)
+        Some(b)
     }
 
     #[inline]
@@ -109,17 +112,20 @@ impl Bits for Packed {
         if self.left == 0 {
             return None;
         }
-        // The unread bits, left-aligned; everything below them is zero,
-        // so the run cannot count past the end of the stream.
-        let ones = (self.enc << (64 - self.left)).leading_ones();
+        // Unread bits are already left-aligned and zero-padded below `left`,
+        // so `leading_ones` cannot count past the end of the stream.
+        let ones = self.bits.leading_ones();
         if ones >= self.left {
             // Truncated mid-variable: the bit loop would have read to the
             // end of the stream looking for the `0`.
+            self.bits = 0;
             self.left = 0;
             return None;
         }
-        self.left -= ones + 1;
-        Some(ones + 1)
+        let shift = ones + 1;
+        self.bits = if shift == 64 { 0 } else { self.bits << shift };
+        self.left -= shift;
+        Some(shift)
     }
 }
 

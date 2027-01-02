@@ -21,6 +21,7 @@
 
 use crate::blc::Term;
 use crate::quantum::{Budget, Capacity, Effect, ErrKind, Fate, Leaf, Prim, Store};
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// Term extended with primitives and handles. Both extensions are closed
@@ -44,97 +45,6 @@ pub fn qt_of_term(t: &Term) -> QTerm {
     }
 }
 
-/// Church booleans under the classical polarity convention:
-/// outcome 0 → true = λx.λy.x, outcome 1 → false = λx.λy.y.
-fn church_bool(outcome_zero: bool) -> QTerm {
-    let v = if outcome_zero { 2 } else { 1 };
-    QTerm::Lam(Rc::new(QTerm::Lam(Rc::new(QTerm::Var(v)))))
-}
-
-// ---------------------------------------------------------------------------
-// shift / beta — the `blc::reduction` kernel transplanted to QTerm
-// (Prim/Handle are closed constants, so they pass through untouched), in
-// its single-pass form. `blc::reduction::beta` is the three-pass
-// `shift(subst(body, 1, shift(arg, 1, 1)), -1, 1)`, which rebuilds every
-// node of the body and of every argument copy on each contraction:
-// `subst` re-shifts the argument at each binder it crosses, and the final
-// shift walks the whole result again. Here the argument is shifted once per
-// occurrence by the depth it lands at (not at all when closed), and every
-// subtree the contraction leaves unchanged keeps its `Rc`. The result is
-// the same term, pinned against the three-pass form by
-// `beta_matches_three_pass_kernel`.
-
-/// Rebuild `App(f, a)` from optional rewrites of its children, sharing
-/// whichever child is unchanged; `None` when neither changed.
-fn rebuild_app(
-    f: &Rc<QTerm>,
-    a: &Rc<QTerm>,
-    nf: Option<QTerm>,
-    na: Option<QTerm>,
-) -> Option<QTerm> {
-    if nf.is_none() && na.is_none() {
-        return None;
-    }
-    Some(QTerm::App(
-        nf.map_or_else(|| f.clone(), Rc::new),
-        na.map_or_else(|| a.clone(), Rc::new),
-    ))
-}
-
-/// Add `d` to every variable `≥ cutoff`; `None` when no such variable
-/// occurs, i.e. the shift is the identity on `t`.
-fn shifted(t: &QTerm, d: i64, cutoff: u32) -> Option<QTerm> {
-    match t {
-        QTerm::Var(n) if *n >= cutoff && d != 0 => Some(QTerm::Var((*n as i64 + d) as u32)),
-        QTerm::Lam(b) => shifted(b, d, cutoff + 1).map(|nb| QTerm::Lam(Rc::new(nb))),
-        QTerm::App(f, a) => rebuild_app(f, a, shifted(f, d, cutoff), shifted(a, d, cutoff)),
-        _ => None,
-    }
-}
-
-/// Does `t` mention a variable free beyond `depth` binders? The closedness
-/// test `instantiate` caches, without building a shifted copy to ask.
-fn has_free(t: &QTerm, depth: u32) -> bool {
-    match t {
-        QTerm::Var(n) => *n > depth,
-        QTerm::Lam(b) => has_free(b, depth + 1),
-        QTerm::App(f, a) => has_free(f, depth) || has_free(a, depth),
-        _ => false,
-    }
-}
-
-/// `body` with variable `depth + 1` (the λ being contracted, seen from
-/// `depth` binders inside the body) replaced by `arg` shifted up by
-/// `depth`, and the body's variables free beyond it lowered by one. `None`
-/// when the subtree mentions neither, so it is its own result. `closed`
-/// caches whether `arg` has free variables, so a closed argument — every
-/// argument of a root-spine redex in a closed program — is shared at every
-/// occurrence instead of re-traversed.
-fn instantiate(body: &QTerm, arg: &QTerm, depth: u32, closed: &mut Option<bool>) -> Option<QTerm> {
-    match body {
-        QTerm::Var(n) if *n == depth + 1 => {
-            if depth == 0 || *closed.get_or_insert_with(|| !has_free(arg, 0)) {
-                Some(arg.clone())
-            } else {
-                Some(shifted(arg, depth as i64, 1).unwrap_or_else(|| arg.clone()))
-            }
-        }
-        QTerm::Var(n) if *n > depth + 1 => Some(QTerm::Var(n - 1)),
-        QTerm::Lam(b) => instantiate(b, arg, depth + 1, closed).map(|nb| QTerm::Lam(Rc::new(nb))),
-        QTerm::App(f, a) => rebuild_app(
-            f,
-            a,
-            instantiate(f, arg, depth, closed),
-            instantiate(a, arg, depth, closed),
-        ),
-        _ => None,
-    }
-}
-
-fn beta(body: &QTerm, arg: &QTerm) -> QTerm {
-    instantiate(body, arg, 0, &mut None).unwrap_or_else(|| body.clone())
-}
-
 /// The trace event for a unary gate firing.
 fn gate1_effect(p: Prim, q: u32, e: u32) -> Effect {
     match p {
@@ -145,38 +55,6 @@ fn gate1_effect(p: Prim, q: u32, e: u32) -> Effect {
         Prim::Z => Effect::Z(q, e),
         _ => unreachable!("gate1_effect on {:?}", p),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Small-step reduction.
-
-enum Step {
-    /// One reduction applied (possibly with store effect); keep going.
-    Reduced(QTerm),
-    /// meas fired on (qubit, epoch): two successor branches (outcome 0, 1).
-    Forked(Box<(QTerm, Store, QTerm, Store)>, u32, u32),
-    /// No redex anywhere: full normal form.
-    Normal,
-    /// Branch died.
-    Died(Fate),
-}
-
-/// Outcome of searching a subterm for the leftmost-outermost redex.
-enum Found {
-    /// Redex found and contracted; any store effect is already applied.
-    /// One variant for both kinds because the driver charges one
-    /// contraction either way — β and primitive firings share the count
-    /// (`Budget::beta`), so a β/effect distinction here would be a
-    /// distinction nothing downstream can use.
-    Rewritten(QTerm),
-    /// meas redex on (qubit, epoch): replacement terms for both outcomes.
-    Fork(QTerm, QTerm, u32, u32),
-    /// Err fired.
-    Fail(ErrKind),
-    /// Capacity fired.
-    Full(Capacity),
-    /// No redex in this subterm (it is in normal form).
-    None,
 }
 
 /// How a primitive treats an argument subterm.
@@ -191,34 +69,6 @@ enum ArgView {
     /// already fully normal (rigid/neutral head), the search returns None
     /// and the primitive application simply stays symbolic in the NF.
     Search,
-}
-
-fn arg_view(t: &QTerm) -> ArgView {
-    match t {
-        QTerm::Handle(q, e) => ArgView::Handle(*q, *e),
-        QTerm::Lam(_) => ArgView::Value,
-        QTerm::Prim(_) => ArgView::Value,
-        QTerm::Var(_) => ArgView::Search,
-        QTerm::App(f, _) => {
-            // Walk the spine: rigid head → neutral (search-inside, may stay
-            // symbolic); undersaturated primitive head → a value (species
-            // Err); saturated prim / Lam / Handle head → reducible (search
-            // will find the redex or the Err).
-            let mut head = f;
-            let mut args = 1usize;
-            loop {
-                match &**head {
-                    QTerm::App(g, _) => {
-                        head = g;
-                        args += 1;
-                    }
-                    QTerm::Var(_) => return ArgView::Search,
-                    QTerm::Prim(p) if args < p.arity() => return ArgView::Value,
-                    _ => return ArgView::Search,
-                }
-            }
-        }
-    }
 }
 
 struct Ctx<'a> {
@@ -238,192 +88,6 @@ impl Ctx<'_> {
         if let Some(t) = self.trace.as_deref_mut() {
             t.push(e());
         }
-    }
-}
-
-/// Find and contract the leftmost-outermost redex in `t`, normal order:
-/// spine head first, then arguments left to right, then under binders.
-fn search(t: &QTerm, cx: &mut Ctx) -> Found {
-    match t {
-        QTerm::Var(_) | QTerm::Prim(_) | QTerm::Handle(_, _) => Found::None,
-        QTerm::Lam(b) => match search(b, cx) {
-            Found::Rewritten(nb) => Found::Rewritten(QTerm::Lam(Rc::new(nb))),
-            Found::Fork(b0, b1, q, e) => {
-                Found::Fork(QTerm::Lam(Rc::new(b0)), QTerm::Lam(Rc::new(b1)), q, e)
-            }
-            other => other,
-        },
-        QTerm::App(f, a) => {
-            // Decompose the spine to find the head.
-            match &**f {
-                QTerm::Lam(body) => return Found::Rewritten(beta(body, a)),
-                QTerm::Handle(_, _) => return Found::Fail(ErrKind::HandleApplied),
-                QTerm::Prim(Prim::New) => {
-                    // new discards its argument unevaluated, species-blind.
-                    return match cx.store.alloc(cx.budget.max_qubits) {
-                        Ok(q) => {
-                            cx.emit(|| Effect::New(q));
-                            Found::Rewritten(QTerm::Handle(q, 0))
-                        }
-                        Err(c) => Found::Full(c),
-                    };
-                }
-                QTerm::Prim(p) if p.arity() == 1 => {
-                    return unary_prim(*p, f, a, cx);
-                }
-                _ => {}
-            }
-            // cnot: spine App(App(cnot, a1), a2).
-            if let QTerm::App(g, a1) = &**f {
-                if let QTerm::Prim(Prim::Cnot) = &**g {
-                    return cnot_prim(g, a1, a, f, cx);
-                }
-            }
-            // Otherwise: reduce inside f first (head position), then a.
-            match search(f, cx) {
-                Found::Rewritten(nf) => Found::Rewritten(QTerm::App(Rc::new(nf), a.clone())),
-                Found::Fork(f0, f1, q, e) => Found::Fork(
-                    QTerm::App(Rc::new(f0), a.clone()),
-                    QTerm::App(Rc::new(f1), a.clone()),
-                    q,
-                    e,
-                ),
-                Found::None => match search(a, cx) {
-                    Found::Rewritten(na) => Found::Rewritten(QTerm::App(f.clone(), Rc::new(na))),
-                    Found::Fork(a0, a1, q, e) => Found::Fork(
-                        QTerm::App(f.clone(), Rc::new(a0)),
-                        QTerm::App(f.clone(), Rc::new(a1)),
-                        q,
-                        e,
-                    ),
-                    other => other,
-                },
-                other => other,
-            }
-        }
-    }
-}
-
-/// Wrap a search result of an argument back into the surrounding context.
-fn wrap_arg(res: Found, rebuild: impl Fn(QTerm) -> QTerm) -> Found {
-    match res {
-        Found::Rewritten(n) => Found::Rewritten(rebuild(n)),
-        Found::Fork(x0, x1, q, e) => Found::Fork(rebuild(x0), rebuild(x1), q, e),
-        other => other,
-    }
-}
-
-/// h/t/meas applied to one argument: argument to WHNF first (searching its
-/// interior — a neutral argument leaves the primitive symbolic in the NF);
-/// species Err on non-handle values precedes any effect.
-fn unary_prim(p: Prim, f: &Rc<QTerm>, a: &Rc<QTerm>, cx: &mut Ctx) -> Found {
-    match arg_view(a) {
-        ArgView::Search => {
-            let f2 = f.clone();
-            wrap_arg(search(a, cx), move |n| QTerm::App(f2.clone(), Rc::new(n)))
-        }
-        ArgView::Value => Found::Fail(ErrKind::Species),
-        ArgView::Handle(q, e) => match p {
-            g if g.is_gate1() => match cx.store.consume(q, e) {
-                Ok(()) => match cx.store.apply_gate1(g, q) {
-                    Ok(()) => {
-                        cx.emit(|| gate1_effect(g, q, e));
-                        Found::Rewritten(QTerm::Handle(q, e + 1))
-                    }
-                    Err(c) => Found::Full(c),
-                },
-                Err(k) => Found::Fail(k),
-            },
-            Prim::Meas => match cx.store.peek(q, e) {
-                Ok(()) => Found::Fork(church_bool(true), church_bool(false), q, e),
-                Err(k) => Found::Fail(k),
-            },
-            _ => unreachable!("unary_prim on {:?}", p),
-        },
-    }
-}
-
-/// cnot with both arguments present: strictly left-to-right WHNF, species
-/// checks first, epoch consumption atomic once the full redex is assembled.
-fn cnot_prim(g: &Rc<QTerm>, a1: &Rc<QTerm>, a2: &Rc<QTerm>, f: &Rc<QTerm>, cx: &mut Ctx) -> Found {
-    // First argument.
-    let (q1, e1) = match arg_view(a1) {
-        ArgView::Search => {
-            let (g2, a2c) = (g.clone(), (**a2).clone());
-            let res = search(a1, cx);
-            let wrapped = wrap_arg(res, move |n| {
-                QTerm::App(
-                    Rc::new(QTerm::App(g2.clone(), Rc::new(n))),
-                    Rc::new(a2c.clone()),
-                )
-            });
-            // A fully-normal neutral first argument leaves the whole
-            // application symbolic, but the second argument's interior must
-            // still normalize for the full NF.
-            return match wrapped {
-                Found::None => {
-                    let f2 = f.clone();
-                    wrap_arg(search(a2, cx), move |n| QTerm::App(f2.clone(), Rc::new(n)))
-                }
-                other => other,
-            };
-        }
-        ArgView::Value => return Found::Fail(ErrKind::Species),
-        ArgView::Handle(q, e) => (q, e),
-    };
-    // Second argument.
-    let (q2v, e2v) = match arg_view(a2) {
-        ArgView::Search => {
-            let f2 = f.clone();
-            return wrap_arg(search(a2, cx), move |n| QTerm::App(f2.clone(), Rc::new(n)));
-        }
-        ArgView::Value => return Found::Fail(ErrKind::Species),
-        ArgView::Handle(q, e) => (q, e),
-    };
-    // Atomic consumption: epoch validity first (a stale handle is the more
-    // informative diagnosis than coincidence), then the same-qubit check,
-    // then both epochs bumped together.
-    if let Err(k) = cx.store.peek(q1, e1) {
-        return Found::Fail(k);
-    }
-    if let Err(k) = cx.store.peek(q2v, e2v) {
-        return Found::Fail(k);
-    }
-    if q1 == q2v {
-        return Found::Fail(ErrKind::SameQubit);
-    }
-    cx.store.consume(q1, e1).expect("peeked");
-    cx.store.consume(q2v, e2v).expect("peeked");
-    cx.store.apply_cnot(q1, q2v);
-    cx.emit(|| Effect::Cnot(q1, e1, q2v, e2v));
-    // Church pair of the fresh epochs: λz. z #(q1,e1+1) #(q2,e2+1).
-    Found::Rewritten(QTerm::Lam(Rc::new(QTerm::App(
-        Rc::new(QTerm::App(
-            Rc::new(QTerm::Var(1)),
-            Rc::new(QTerm::Handle(q1, e1 + 1)),
-        )),
-        Rc::new(QTerm::Handle(q2v, e2v + 1)),
-    ))))
-}
-
-fn step(t: &QTerm, store: &mut Store, trace: Option<&mut Vec<Effect>>, budget: &Budget) -> Step {
-    let mut cx = Ctx {
-        store,
-        budget,
-        trace,
-    };
-    match search(t, &mut cx) {
-        Found::Rewritten(nt) => Step::Reduced(nt),
-        Found::Fork(t0, t1, q, e) => {
-            let mut s0 = store.clone();
-            let mut s1 = store.clone();
-            s0.measure_project(q, false);
-            s1.measure_project(q, true);
-            Step::Forked(Box::new((t0, s0, t1, s1)), q, e)
-        }
-        Found::None => Step::Normal,
-        Found::Fail(k) => Step::Died(Fate::Err(k)),
-        Found::Full(c) => Step::Died(Fate::Capacity(c)),
     }
 }
 
@@ -453,6 +117,424 @@ pub fn run_traced(term: QTerm, budget: &Budget) -> Vec<(Leaf, Vec<Effect>)> {
     run_impl::<true>(term, budget)
 }
 
+// ---------------------------------------------------------------------------
+// Internal meta-cached reference term (`RNode`) used by `run_impl`.
+//
+// Preserves the public `QTerm` enum untouched while caching two O(1) facts on
+// every node:
+// - `max_free`: largest free de Bruijn index (0 = closed), letting `instantiate`
+//   and `shifted` skip closed subtrees (like the 200-node Church-pair bitlist
+//   `⌜p⌝` in `q selfint`) and share `Rc<RNode>`s in O(1) without calling
+//   `has_free` or re-allocating `Rc`s.
+// - `normal`: lazily latched to `true` once `search` proves the immutable
+//   subtree has no redexes (store-independent, because any `Handle` in
+//   operator or primitive-arg position returns `Fail`/`Rewritten`/`Fork`/`Full`,
+//   never `Found::None`).
+// ---------------------------------------------------------------------------
+
+enum RKind {
+    Var(u32),
+    Lam(Rc<RNode>),
+    App(Rc<RNode>, Rc<RNode>),
+    Prim(Prim),
+    Handle(u32, u32),
+}
+
+struct RNode {
+    kind: RKind,
+    max_free: u32,
+    normal: Cell<bool>,
+}
+
+thread_local! {
+    static INTERNED_VARS: [Rc<RNode>; 65] = std::array::from_fn(|n| {
+        Rc::new(RNode {
+            kind: RKind::Var(n as u32),
+            max_free: n as u32,
+            normal: Cell::new(true),
+        })
+    });
+    static INTERNED_PRIMS: [Rc<RNode>; 8] = [
+        Prim::New,
+        Prim::H,
+        Prim::T,
+        Prim::Cnot,
+        Prim::Meas,
+        Prim::S,
+        Prim::X,
+        Prim::Z,
+    ]
+    .map(|p| {
+        Rc::new(RNode {
+            kind: RKind::Prim(p),
+            max_free: 0,
+            normal: Cell::new(true),
+        })
+    });
+}
+
+#[inline]
+fn prim_idx(p: Prim) -> usize {
+    match p {
+        Prim::New => 0,
+        Prim::H => 1,
+        Prim::T => 2,
+        Prim::Cnot => 3,
+        Prim::Meas => 4,
+        Prim::S => 5,
+        Prim::X => 6,
+        Prim::Z => 7,
+    }
+}
+
+impl RNode {
+    #[inline]
+    fn var(n: u32) -> Rc<Self> {
+        if (n as usize) < 65 {
+            return INTERNED_VARS.with(|t| Rc::clone(&t[n as usize]));
+        }
+        Rc::new(Self {
+            kind: RKind::Var(n),
+            max_free: n,
+            normal: Cell::new(true),
+        })
+    }
+
+    #[inline]
+    fn lam(b: Rc<Self>) -> Rc<Self> {
+        let mf = b.max_free.saturating_sub(1);
+        let norm = b.normal.get();
+        Rc::new(Self {
+            kind: RKind::Lam(b),
+            max_free: mf,
+            normal: Cell::new(norm),
+        })
+    }
+
+    #[inline]
+    fn app(f: Rc<Self>, a: Rc<Self>) -> Rc<Self> {
+        let mf = f.max_free.max(a.max_free);
+        Rc::new(Self {
+            kind: RKind::App(f, a),
+            max_free: mf,
+            normal: Cell::new(false),
+        })
+    }
+
+    #[inline]
+    fn prim(p: Prim) -> Rc<Self> {
+        INTERNED_PRIMS.with(|t| Rc::clone(&t[prim_idx(p)]))
+    }
+
+    #[inline]
+    fn handle(q: u32, e: u32) -> Rc<Self> {
+        Rc::new(Self {
+            kind: RKind::Handle(q, e),
+            max_free: 0,
+            normal: Cell::new(true),
+        })
+    }
+
+    fn from_qterm(t: &QTerm) -> Rc<Self> {
+        match t {
+            QTerm::Var(n) => Self::var(*n),
+            QTerm::Lam(b) => Self::lam(Self::from_qterm(b)),
+            QTerm::App(f, a) => Self::app(Self::from_qterm(f), Self::from_qterm(a)),
+            QTerm::Prim(p) => Self::prim(*p),
+            QTerm::Handle(q, e) => Self::handle(*q, *e),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_qterm(&self) -> QTerm {
+        match &self.kind {
+            RKind::Var(n) => QTerm::Var(*n),
+            RKind::Lam(b) => QTerm::Lam(Rc::new(b.to_qterm())),
+            RKind::App(f, a) => QTerm::App(Rc::new(f.to_qterm()), Rc::new(a.to_qterm())),
+            RKind::Prim(p) => QTerm::Prim(*p),
+            RKind::Handle(q, e) => QTerm::Handle(*q, *e),
+        }
+    }
+
+    fn church_bool(outcome_zero: bool) -> Rc<Self> {
+        Self::lam(Self::lam(Self::var(if outcome_zero { 2 } else { 1 })))
+    }
+}
+
+fn r_shifted(t: &Rc<RNode>, d: i64, cutoff: u32) -> Option<Rc<RNode>> {
+    if t.max_free < cutoff || d == 0 {
+        return None;
+    }
+    match &t.kind {
+        RKind::Var(n) => Some(RNode::var((*n as i64 + d) as u32)),
+        RKind::Lam(b) => r_shifted(b, d, cutoff + 1).map(RNode::lam),
+        RKind::App(f, a) => {
+            let nf = r_shifted(f, d, cutoff);
+            let na = r_shifted(a, d, cutoff);
+            if nf.is_none() && na.is_none() {
+                None
+            } else {
+                Some(RNode::app(
+                    nf.unwrap_or_else(|| Rc::clone(f)),
+                    na.unwrap_or_else(|| Rc::clone(a)),
+                ))
+            }
+        }
+        RKind::Prim(_) | RKind::Handle(_, _) => None,
+    }
+}
+
+fn r_instantiate(body: &Rc<RNode>, arg: &Rc<RNode>, depth: u32) -> Option<Rc<RNode>> {
+    if body.max_free <= depth {
+        return None;
+    }
+    match &body.kind {
+        RKind::Var(n) if *n == depth + 1 => {
+            if depth == 0 || arg.max_free == 0 {
+                Some(Rc::clone(arg))
+            } else {
+                Some(r_shifted(arg, depth as i64, 1).unwrap_or_else(|| Rc::clone(arg)))
+            }
+        }
+        RKind::Var(n) => Some(RNode::var(n - 1)), // n > depth + 1 guaranteed by max_free > depth
+        RKind::Lam(b) => r_instantiate(b, arg, depth + 1).map(RNode::lam),
+        RKind::App(f, a) => {
+            let nf = r_instantiate(f, arg, depth);
+            let na = r_instantiate(a, arg, depth);
+            if nf.is_none() && na.is_none() {
+                None
+            } else {
+                Some(RNode::app(
+                    nf.unwrap_or_else(|| Rc::clone(f)),
+                    na.unwrap_or_else(|| Rc::clone(a)),
+                ))
+            }
+        }
+        RKind::Prim(_) | RKind::Handle(_, _) => None,
+    }
+}
+
+#[cfg(test)]
+fn beta(body: &QTerm, arg: &QTerm) -> QTerm {
+    r_beta(&RNode::from_qterm(body), &RNode::from_qterm(arg)).to_qterm()
+}
+
+#[inline]
+fn r_beta(body: &Rc<RNode>, arg: &Rc<RNode>) -> Rc<RNode> {
+    r_instantiate(body, arg, 0).unwrap_or_else(|| Rc::clone(body))
+}
+
+enum RStep {
+    Reduced(Rc<RNode>),
+    Forked(Box<(Rc<RNode>, Store, Rc<RNode>, Store)>, u32, u32),
+    Normal,
+    Died(Fate),
+}
+
+enum RFound {
+    Rewritten(Rc<RNode>),
+    Fork(Rc<RNode>, Rc<RNode>, u32, u32),
+    Fail(ErrKind),
+    Full(Capacity),
+    None,
+}
+
+fn r_arg_view(t: &Rc<RNode>) -> ArgView {
+    match &t.kind {
+        RKind::Handle(q, e) => ArgView::Handle(*q, *e),
+        RKind::Lam(_) | RKind::Prim(_) => ArgView::Value,
+        RKind::Var(_) => ArgView::Search,
+        RKind::App(f, _) => {
+            let mut head = f;
+            let mut args = 1usize;
+            loop {
+                match &head.kind {
+                    RKind::App(g, _) => {
+                        head = g;
+                        args += 1;
+                    }
+                    RKind::Var(_) => return ArgView::Search,
+                    RKind::Prim(p) if args < p.arity() => return ArgView::Value,
+                    _ => return ArgView::Search,
+                }
+            }
+        }
+    }
+}
+
+fn r_wrap_arg(res: RFound, rebuild: impl Fn(Rc<RNode>) -> Rc<RNode>) -> RFound {
+    match res {
+        RFound::Rewritten(n) => RFound::Rewritten(rebuild(n)),
+        RFound::Fork(x0, x1, q, e) => RFound::Fork(rebuild(x0), rebuild(x1), q, e),
+        other => other,
+    }
+}
+
+fn r_unary_prim(p: Prim, f: &Rc<RNode>, a: &Rc<RNode>, cx: &mut Ctx) -> RFound {
+    match r_arg_view(a) {
+        ArgView::Search => {
+            let f2 = Rc::clone(f);
+            r_wrap_arg(r_search(a, cx), move |n| RNode::app(Rc::clone(&f2), n))
+        }
+        ArgView::Value => RFound::Fail(ErrKind::Species),
+        ArgView::Handle(q, e) => match p {
+            g if g.is_gate1() => match cx.store.consume(q, e) {
+                Ok(()) => match cx.store.apply_gate1(g, q) {
+                    Ok(()) => {
+                        cx.emit(|| gate1_effect(g, q, e));
+                        RFound::Rewritten(RNode::handle(q, e + 1))
+                    }
+                    Err(c) => RFound::Full(c),
+                },
+                Err(k) => RFound::Fail(k),
+            },
+            Prim::Meas => match cx.store.peek(q, e) {
+                Ok(()) => RFound::Fork(RNode::church_bool(true), RNode::church_bool(false), q, e),
+                Err(k) => RFound::Fail(k),
+            },
+            _ => unreachable!("r_unary_prim on {:?}", p),
+        },
+    }
+}
+
+fn r_cnot_prim(
+    g: &Rc<RNode>,
+    a1: &Rc<RNode>,
+    a2: &Rc<RNode>,
+    f: &Rc<RNode>,
+    cx: &mut Ctx,
+) -> RFound {
+    let (q1, e1) = match r_arg_view(a1) {
+        ArgView::Search => {
+            let (g2, a2c) = (Rc::clone(g), Rc::clone(a2));
+            let res = r_search(a1, cx);
+            let wrapped = r_wrap_arg(res, move |n| {
+                RNode::app(RNode::app(Rc::clone(&g2), n), Rc::clone(&a2c))
+            });
+            return match wrapped {
+                RFound::None => {
+                    let f2 = Rc::clone(f);
+                    r_wrap_arg(r_search(a2, cx), move |n| RNode::app(Rc::clone(&f2), n))
+                }
+                other => other,
+            };
+        }
+        ArgView::Value => return RFound::Fail(ErrKind::Species),
+        ArgView::Handle(q, e) => (q, e),
+    };
+    let (q2v, e2v) = match r_arg_view(a2) {
+        ArgView::Search => {
+            let f2 = Rc::clone(f);
+            return r_wrap_arg(r_search(a2, cx), move |n| RNode::app(Rc::clone(&f2), n));
+        }
+        ArgView::Value => return RFound::Fail(ErrKind::Species),
+        ArgView::Handle(q, e) => (q, e),
+    };
+    if let Err(k) = cx.store.peek(q1, e1) {
+        return RFound::Fail(k);
+    }
+    if let Err(k) = cx.store.peek(q2v, e2v) {
+        return RFound::Fail(k);
+    }
+    if q1 == q2v {
+        return RFound::Fail(ErrKind::SameQubit);
+    }
+    cx.store.consume(q1, e1).expect("peeked");
+    cx.store.consume(q2v, e2v).expect("peeked");
+    cx.store.apply_cnot(q1, q2v);
+    cx.emit(|| Effect::Cnot(q1, e1, q2v, e2v));
+    RFound::Rewritten(RNode::lam(RNode::app(
+        RNode::app(RNode::var(1), RNode::handle(q1, e1 + 1)),
+        RNode::handle(q2v, e2v + 1),
+    )))
+}
+
+fn r_search(t: &Rc<RNode>, cx: &mut Ctx) -> RFound {
+    if t.normal.get() {
+        return RFound::None;
+    }
+    let res = match &t.kind {
+        RKind::Var(_) | RKind::Prim(_) | RKind::Handle(_, _) => RFound::None,
+        RKind::Lam(b) => match r_search(b, cx) {
+            RFound::Rewritten(nb) => RFound::Rewritten(RNode::lam(nb)),
+            RFound::Fork(b0, b1, q, e) => RFound::Fork(RNode::lam(b0), RNode::lam(b1), q, e),
+            other => other,
+        },
+        RKind::App(f, a) => {
+            match &f.kind {
+                RKind::Lam(body) => return RFound::Rewritten(r_beta(body, a)),
+                RKind::Handle(_, _) => return RFound::Fail(ErrKind::HandleApplied),
+                RKind::Prim(Prim::New) => {
+                    return match cx.store.alloc(cx.budget.max_qubits) {
+                        Ok(q) => {
+                            cx.emit(|| Effect::New(q));
+                            RFound::Rewritten(RNode::handle(q, 0))
+                        }
+                        Err(c) => RFound::Full(c),
+                    };
+                }
+                RKind::Prim(p) if p.arity() == 1 => {
+                    return r_unary_prim(*p, f, a, cx);
+                }
+                _ => {}
+            }
+            if let RKind::App(g, a1) = &f.kind {
+                if let RKind::Prim(Prim::Cnot) = &g.kind {
+                    return r_cnot_prim(g, a1, a, f, cx);
+                }
+            }
+            match r_search(f, cx) {
+                RFound::Rewritten(nf) => RFound::Rewritten(RNode::app(nf, Rc::clone(a))),
+                RFound::Fork(f0, f1, q, e) => RFound::Fork(
+                    RNode::app(f0, Rc::clone(a)),
+                    RNode::app(f1, Rc::clone(a)),
+                    q,
+                    e,
+                ),
+                RFound::None => match r_search(a, cx) {
+                    RFound::Rewritten(na) => RFound::Rewritten(RNode::app(Rc::clone(f), na)),
+                    RFound::Fork(a0, a1, q, e) => RFound::Fork(
+                        RNode::app(Rc::clone(f), a0),
+                        RNode::app(Rc::clone(f), a1),
+                        q,
+                        e,
+                    ),
+                    other => other,
+                },
+                other => other,
+            }
+        }
+    };
+    if matches!(res, RFound::None) {
+        t.normal.set(true);
+    }
+    res
+}
+
+fn r_step(
+    t: &Rc<RNode>,
+    store: &mut Store,
+    trace: Option<&mut Vec<Effect>>,
+    budget: &Budget,
+) -> RStep {
+    let mut cx = Ctx {
+        store,
+        budget,
+        trace,
+    };
+    match r_search(t, &mut cx) {
+        RFound::Rewritten(nt) => RStep::Reduced(nt),
+        RFound::Fork(t0, t1, q, e) => {
+            let mut s0 = store.clone();
+            let s1 = s0.split_measure(q);
+            RStep::Forked(Box::new((t0, s0, t1, s1)), q, e)
+        }
+        RFound::None => RStep::Normal,
+        RFound::Fail(k) => RStep::Died(Fate::Err(k)),
+        RFound::Full(c) => RStep::Died(Fate::Capacity(c)),
+    }
+}
+
 /// The one branch-tree driver, parameterised on whether effect paths are
 /// kept. Under `TRACE = false` — the lockstep and census path — every
 /// trace `Vec` stays empty and unallocated, and the per-fork clone the
@@ -462,8 +544,8 @@ fn run_impl<const TRACE: bool>(term: QTerm, budget: &Budget) -> Vec<(Leaf, Vec<E
     // engines' β-check placement stops agreeing, so neither accepts one.
     budget.validate().expect("degenerate budget");
     let mut leaves = Vec::new();
-    let mut work: Vec<(QTerm, Store, Vec<Effect>, u64, u64)> =
-        vec![(term, Store::new(), Vec::new(), 0, 0)];
+    type WorkItem = (Rc<RNode>, Store, Vec<Effect>, u64, u64);
+    let mut work: Vec<WorkItem> = vec![(RNode::from_qterm(&term), Store::new(), Vec::new(), 0, 0)];
     let mut branches = 1usize;
     while let Some((mut t, mut store, mut trace, mut nbeta, mut ntrans)) = work.pop() {
         loop {
@@ -481,12 +563,12 @@ fn run_impl<const TRACE: bool>(term: QTerm, budget: &Budget) -> Vec<(Leaf, Vec<E
             }
             ntrans += 1;
             let tr = if TRACE { Some(&mut trace) } else { None };
-            match step(&t, &mut store, tr, budget) {
-                Step::Reduced(nt) => {
+            match r_step(&t, &mut store, tr, budget) {
+                RStep::Reduced(nt) => {
                     nbeta += 1; // β and primitive contractions share the count
                     t = nt;
                 }
-                Step::Forked(fork, q, e) => {
+                RStep::Forked(fork, q, e) => {
                     let (t0, s0, t1, s1) = *fork;
                     branches += 1;
                     if branches > budget.max_branches {
@@ -511,7 +593,7 @@ fn run_impl<const TRACE: bool>(term: QTerm, budget: &Budget) -> Vec<(Leaf, Vec<E
                     t = t0;
                     store = s0;
                 }
-                Step::Normal => {
+                RStep::Normal => {
                     let mass = store.mass();
                     match mass {
                         Some(_) => leaves.push((
@@ -533,7 +615,7 @@ fn run_impl<const TRACE: bool>(term: QTerm, budget: &Budget) -> Vec<(Leaf, Vec<E
                     }
                     break;
                 }
-                Step::Died(fate) => {
+                RStep::Died(fate) => {
                     let mass = store.mass();
                     leaves.push((
                         Leaf {
@@ -708,13 +790,14 @@ mod tests {
         assert!(checked > 100_000, "{checked}");
     }
 
-    fn run_to_nf(mut t: QTerm) -> Option<QTerm> {
+    fn run_to_nf(t: QTerm) -> Option<QTerm> {
         let budget = Budget::default();
         let mut store = Store::new();
+        let mut cur = RNode::from_qterm(&t);
         for _ in 0..budget.trans {
-            match step(&t, &mut store, None, &budget) {
-                Step::Reduced(nt) => t = nt,
-                Step::Normal => return Some(t),
+            match r_step(&cur, &mut store, None, &budget) {
+                RStep::Reduced(nt) => cur = nt,
+                RStep::Normal => return Some(cur.to_qterm()),
                 _ => return None,
             }
         }

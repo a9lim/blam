@@ -33,7 +33,7 @@
 //! out is what lets `blam adjudicate` and `blam solomonoff` share this
 //! code without inheriting a sweep's accumulated state.
 
-use crate::classical::escalation::{self, emit_bits, EngineCfg, LTerm, NoNf, Why, DEFAULT_CAP};
+use crate::classical::escalation::{self, replay_nf_ops, EngineCfg, NfOp, NoNf, Why, DEFAULT_CAP};
 use crate::classical::machine::{Machine, Pool, Sink};
 use crate::classical::oracle::no_nf_unmetered;
 use crate::classical::OutOfFuel;
@@ -300,15 +300,34 @@ pub fn adjudicate_fast<S: Sink + Default>(
 /// its semantic state on entry, so re-decoding the term into a fresh
 /// pool and running this on a different worker gives bit-identical
 /// results, transition counts included.
-pub fn adjudicate_slow<S: Sink + Default>(
+/// Result of running rung 2 + escalation (before any multi-second KN rescue).
+/// Allows Phase B schedulers (such as `census`) to prioritize slow rescues
+/// ahead of remaining cheap rung-2/escalation survivors (LPT scheduling).
+#[derive(Debug)]
+pub enum PreRescue {
+    Done(LadderOutcome),
+    NeedsRescue(RescueJob),
+}
+
+/// Deferred rescue state produced by [`adjudicate_pre_rescue`]. `Send` so
+/// Phase B workers can share a high-priority rescue queue across threads.
+#[derive(Debug)]
+pub struct RescueJob {
+    tel: Telemetry,
+    nf: Option<Vec<NfOp>>,
+    escal_why: Option<Why>,
+}
+
+/// Rung 2 + escalation without running the rescue KN pass yet.
+pub fn adjudicate_pre_rescue<S: Sink + Default>(
     cfg: &LadderCfg,
     pool: &Pool,
     vm: &mut Machine,
     root: u32,
     sink: &mut S,
-) -> LadderOutcome {
+) -> PreRescue {
     let mut tel = Telemetry::default();
-    let out = |verdict, rung, tel| LadderOutcome { verdict, rung, tel };
+    let out = |verdict, rung, tel| PreRescue::Done(LadderOutcome { verdict, rung, tel });
 
     *sink = S::default();
     match vm.normalize_capped(
@@ -335,69 +354,92 @@ pub fn adjudicate_slow<S: Sink + Default>(
         }
     }
 
-    // Escalation: full BB.lhs semantics.
-    let t = LTerm::from_pool(pool, root);
-    let verdict = escalation::normal_form(cfg.engine, cfg.bb_cap, &t);
-    // The rescue, shared by the engine-Halt and engine-Unknown paths:
-    // the engine's β-count isn't canonical (history machinery, no step
-    // ledger, and simplify inlines βs), so a KN re-run recovers it —
-    // and on the Unknown path the same run is a genuine last attempt.
-    let rescue = |vm: &mut Machine, sink: &mut S, tel: &mut Telemetry| {
-        *sink = S::default();
-        match vm.normalize_capped(
-            pool,
-            root,
-            cfg.rescue,
-            cfg.rescue.saturating_mul(cfg.rescue_trans_mult),
-            sink,
-        ) {
-            Ok(steps) => {
-                tel.last_trans = vm.last_trans;
-                Some(steps)
-            }
-            Err(e) => {
-                tel.rescue_stuck = Some(e);
-                tel.rescue_died = Some((vm.last_steps, vm.last_trans));
-                None
-            }
-        }
-    };
-    let rescued = |steps| Verdict::Halt {
-        nf: NfSize::Streamed,
-        steps: Some(steps),
-    };
-    match verdict {
-        Ok(nf) => match rescue(vm, sink, &mut tel) {
-            Some(steps) => out(rescued(steps), Rung::Rescue, tel),
-            None => {
-                // Proven halt, canonical count unavailable. Hand the
-                // engine's own normal form to the sink so the Halt
-                // contract holds on this path too — the readback the
-                // rescue could not finish, done structurally instead.
-                *sink = S::default();
-                emit_bits(&nf, sink);
-                debug_assert!(nf.bit_size() > 0);
-                out(
-                    Verdict::Halt {
-                        nf: NfSize::Streamed,
-                        steps: None,
-                    },
-                    Rung::Escalation,
-                    tel,
-                )
-            }
-        },
+    // Escalation: full BB.lhs semantics, imported straight into the arena.
+    match escalation::normal_form_pool_ops(cfg.engine, cfg.bb_cap, pool, root) {
+        Ok(nf) => PreRescue::NeedsRescue(RescueJob {
+            tel,
+            nf: Some(nf),
+            escal_why: None,
+        }),
         Err(NoNf::Diverge { head_chain }) => {
             tel.head_diverge = head_chain;
             out(Verdict::Diverge, Rung::Escalation, tel)
         }
         Err(NoNf::Unknown(why)) => {
             tel.escal_why = Some(why);
-            match rescue(vm, sink, &mut tel) {
-                Some(steps) => out(rescued(steps), Rung::Rescue, tel),
-                None => out(Verdict::Unknown(why), Rung::Escalation, tel),
+            PreRescue::NeedsRescue(RescueJob {
+                tel,
+                nf: None,
+                escal_why: Some(why),
+            })
+        }
+    }
+}
+
+/// Finish a deferred rescue returned by [`adjudicate_pre_rescue`].
+pub fn adjudicate_rescue<S: Sink + Default>(
+    cfg: &LadderCfg,
+    pool: &Pool,
+    vm: &mut Machine,
+    root: u32,
+    mut job: RescueJob,
+    sink: &mut S,
+) -> LadderOutcome {
+    *sink = S::default();
+    match vm.normalize_capped(
+        pool,
+        root,
+        cfg.rescue,
+        cfg.rescue.saturating_mul(cfg.rescue_trans_mult),
+        sink,
+    ) {
+        Ok(steps) => {
+            job.tel.last_trans = vm.last_trans;
+            LadderOutcome {
+                verdict: Verdict::Halt {
+                    nf: NfSize::Streamed,
+                    steps: Some(steps),
+                },
+                rung: Rung::Rescue,
+                tel: job.tel,
             }
         }
+        Err(e) => {
+            job.tel.rescue_stuck = Some(e);
+            job.tel.rescue_died = Some((vm.last_steps, vm.last_trans));
+            if let Some(nf) = job.nf {
+                *sink = S::default();
+                replay_nf_ops(&nf, sink);
+                debug_assert!(!nf.is_empty());
+                LadderOutcome {
+                    verdict: Verdict::Halt {
+                        nf: NfSize::Streamed,
+                        steps: None,
+                    },
+                    rung: Rung::Escalation,
+                    tel: job.tel,
+                }
+            } else {
+                LadderOutcome {
+                    verdict: Verdict::Unknown(job.escal_why.expect("unknown job carries why")),
+                    rung: Rung::Escalation,
+                    tel: job.tel,
+                }
+            }
+        }
+    }
+}
+
+pub fn adjudicate_slow<S: Sink + Default>(
+    cfg: &LadderCfg,
+    pool: &Pool,
+    vm: &mut Machine,
+    root: u32,
+    sink: &mut S,
+) -> LadderOutcome {
+    match adjudicate_pre_rescue(cfg, pool, vm, root, sink) {
+        PreRescue::Done(o) => o,
+        PreRescue::NeedsRescue(job) => adjudicate_rescue(cfg, pool, vm, root, job, sink),
     }
 }
 

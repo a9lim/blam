@@ -9,15 +9,18 @@ use std::sync::Arc;
 use crate::quantum::scalar::ExactSum;
 
 use super::admission::{
-    try_admit, try_admit_probe_with_cap_profiled, try_admit_probe_with_cap_profiled_without_digest,
-    try_admit_with_cap_profiled, try_admit_with_cap_profiled_without_digest, AdmissionTelemetry,
-    Gate1Admission, CANONICAL_STATE_CAP,
+    try_admit, try_admit_probe_with_cap_profiled, try_admit_probe_with_cap_profiled_with_carrier,
+    try_admit_probe_with_cap_profiled_without_digest, try_admit_with_cap_profiled,
+    try_admit_with_cap_profiled_with_carrier, try_admit_with_cap_profiled_without_digest,
+    AdmissionTelemetry, Gate1Admission, CANONICAL_STATE_CAP,
 };
 use super::amp::Amp;
 use super::fasthash::{hash_one, FastHasher, HashIndex, HashMap as FastMap, HashSet as FastSet};
 use super::gate2check::{structural_admission, StructuralAdmission};
-use super::kernel::edge_coefficient;
-use super::readback::{nf_gram_with, nf_init, nf_step_with, MachineKind, NfError};
+use super::kernel::{edge_coefficient, StepRows};
+use super::readback::{
+    nf_gram_with, nf_init, nf_step_with, nf_step_with_inline, MachineKind, NfCarrier, NfError,
+};
 use super::state::{Nf, NfState, NfTerminal, TerminalGarbage};
 use super::term::Term;
 use super::wire::CertEntries;
@@ -122,6 +125,81 @@ pub fn select(term: Term) -> Sector {
 /// images never enter Gate 1 and therefore return zeroed admission telemetry.
 pub fn select_profiled(term: Term) -> (Sector, AdmissionTelemetry) {
     select_profiled_inner(term, true)
+}
+
+/// Census selector result carrying the already-built verified Gate-1 `NfCarrier`
+/// so census evolution can step directly on integer state IDs.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SelectedWithCarrier {
+    pub sector: Sector,
+    pub carrier: Option<NfCarrier>,
+}
+
+/// Census selector variant that omits local wire digest and retains the
+/// verified `NfCarrier` for direct evolution.
+#[doc(hidden)]
+pub fn select_profiled_with_carrier(term: Term) -> (SelectedWithCarrier, AdmissionTelemetry) {
+    let (selection, carrier, telemetry) = match structural_admission(&term) {
+        Ok(Some(admission)) => (
+            Selection::Structural(admission),
+            None,
+            AdmissionTelemetry::default(),
+        ),
+        _ => {
+            let (admission, telemetry) =
+                try_admit_with_cap_profiled_with_carrier(&term, CANONICAL_STATE_CAP);
+            match admission {
+                Some((adm, carrier)) => (Selection::Gate1(adm), Some(carrier), telemetry),
+                None => (Selection::Conservative, None, telemetry),
+            }
+        }
+    };
+    (
+        SelectedWithCarrier {
+            sector: Sector {
+                term: Arc::new(term),
+                selection,
+            },
+            carrier,
+        },
+        telemetry,
+    )
+}
+
+/// Census probe variant that omits local wire digest and retains the verified
+/// `NfCarrier` on admission.
+#[doc(hidden)]
+pub fn select_probe_profiled_with_carrier(
+    term: Term,
+    gate1_state_cap: usize,
+) -> (Option<SelectedWithCarrier>, AdmissionTelemetry) {
+    match structural_admission(&term) {
+        Ok(Some(admission)) => (
+            Some(SelectedWithCarrier {
+                sector: Sector {
+                    term: Arc::new(term),
+                    selection: Selection::Structural(admission),
+                },
+                carrier: None,
+            }),
+            AdmissionTelemetry::default(),
+        ),
+        _ => {
+            let (admission, telemetry) =
+                try_admit_probe_with_cap_profiled_with_carrier(&term, gate1_state_cap);
+            (
+                admission.map(|(adm, carrier)| SelectedWithCarrier {
+                    sector: Sector {
+                        term: Arc::new(term),
+                        selection: Selection::Gate1(adm),
+                    },
+                    carrier: Some(carrier),
+                }),
+                telemetry,
+            )
+        }
+    }
 }
 
 /// Census selector variant that omits local carrier-digest telemetry.
@@ -394,10 +472,108 @@ pub fn initial_vector(sector: &Sector) -> Superposition {
 /// The step is transactional: any capacity/basis failure discards the local
 /// target map and returns a typed outcome.
 pub fn u(sector: &Sector, vector: &Superposition) -> Result<Superposition, SemanticsError> {
-    let mut distinct = FastSet::default();
-    if !vector.iter().all(|(basis, _)| distinct.insert(basis)) {
-        return Err(SemanticsError::DuplicateBasis);
+    u_inner::<false>(sector, vector)
+}
+
+/// Census-only variant for trajectories known to start at `nf_init()`.
+#[doc(hidden)]
+pub fn u_reachable(
+    sector: &Sector,
+    vector: &Superposition,
+) -> Result<Superposition, SemanticsError> {
+    u_inner::<true>(sector, vector)
+}
+
+fn u_inner<const REACHABLE: bool>(
+    sector: &Sector,
+    vector: &Superposition,
+) -> Result<Superposition, SemanticsError> {
+    if vector.len() == 2 {
+        if vector[0].0 == vector[1].0 {
+            return Err(SemanticsError::DuplicateBasis);
+        }
+    } else if vector.len() > 2 {
+        let mut distinct = FastSet::default();
+        if !vector.iter().all(|(basis, _)| distinct.insert(basis)) {
+            return Err(SemanticsError::DuplicateBasis);
+        }
     }
+    // Single-basis fast path (covers >95% of census evolution steps):
+    // skips `FastSet`, `HashIndex`, and redundant `norm` recomputation on a
+    // single deterministic unit-amplitude step.
+    if vector.len() == 1 {
+        let (source, amplitude) = &vector[0];
+        let source_norm = amplitude.norm_sq().ok_or(SemanticsError::Capacity)?;
+        let (live, history) = match (sector.conservative(), source) {
+            (false, BasisState::Admitted(live)) => (live, None),
+            (true, BasisState::Conservative(state)) => (state.live(), Some(&state.history)),
+            _ => return Err(SemanticsError::BasisKind),
+        };
+        let rows = nf_step_with_inline::<REACHABLE>(
+            sector.machine(),
+            sector.term(),
+            live,
+            sector.certificate(),
+        );
+        match rows {
+            StepRows::Empty => return Err(SemanticsError::NoTransition),
+            StepRows::One(row) => {
+                let coefficient = edge_coefficient(row.sign, row.dk, &row.rule)
+                    .ok_or(SemanticsError::Capacity)?;
+                let contribution = amplitude.mul(coefficient).ok_or(SemanticsError::Capacity)?;
+                let next_basis = if let Some(history) = history {
+                    BasisState::Conservative(ConservativeState {
+                        live: row.state,
+                        history: history.append(live),
+                    })
+                } else {
+                    BasisState::Admitted(row.state)
+                };
+                if contribution.is_zero() {
+                    if source_norm != Amp::ZERO {
+                        return Err(SemanticsError::NormLeak);
+                    }
+                    return Ok(Vec::new());
+                }
+                if coefficient != Amp::ONE {
+                    let target_norm = contribution.norm_sq().ok_or(SemanticsError::Capacity)?;
+                    if target_norm != source_norm {
+                        return Err(SemanticsError::NormLeak);
+                    }
+                }
+                return Ok(vec![(next_basis, contribution)]);
+            }
+            StepRows::Two(r0, r1) => {
+                let next_history = history.map(|h| h.append(live));
+                let mut target: Superposition = Vec::with_capacity(2);
+                for row in [r0, r1] {
+                    let coefficient = edge_coefficient(row.sign, row.dk, &row.rule)
+                        .ok_or(SemanticsError::Capacity)?;
+                    let contribution =
+                        amplitude.mul(coefficient).ok_or(SemanticsError::Capacity)?;
+                    let basis = if let Some(history) = &next_history {
+                        BasisState::Conservative(ConservativeState {
+                            live: row.state,
+                            history: history.clone(),
+                        })
+                    } else {
+                        BasisState::Admitted(row.state)
+                    };
+                    if let Some((_, amp)) = target.iter_mut().find(|(b, _)| *b == basis) {
+                        *amp = amp.add(contribution).ok_or(SemanticsError::Capacity)?;
+                    } else {
+                        target.push((basis, contribution));
+                    }
+                }
+                target.retain(|(_, amplitude)| !amplitude.is_zero());
+                if norm(&target)? != source_norm {
+                    return Err(SemanticsError::NormLeak);
+                }
+                return Ok(target);
+            }
+        }
+    }
+
     let source_norm = norm(vector)?;
     let mut target: Superposition = Vec::new();
     // First-touch target ids, each target hashed once and never cloned.
@@ -408,8 +584,13 @@ pub fn u(sector: &Sector, vector: &Superposition) -> Result<Superposition, Seman
             (true, BasisState::Conservative(state)) => (state.live(), Some(&state.history)),
             _ => return Err(SemanticsError::BasisKind),
         };
-        let rows = nf_step_with(sector.machine(), sector.term(), live, sector.certificate());
-        if rows.is_empty() {
+        let rows = nf_step_with_inline::<REACHABLE>(
+            sector.machine(),
+            sector.term(),
+            live,
+            sector.certificate(),
+        );
+        if matches!(rows, StepRows::Empty) {
             return Err(SemanticsError::NoTransition);
         }
         let next_history = history.map(|history| history.append(live));
@@ -441,6 +622,298 @@ pub fn u(sector: &Sector, vector: &Superposition) -> Result<Superposition, Seman
         return Err(SemanticsError::NormLeak);
     }
     Ok(target)
+}
+
+/// Outcome of evolving an admitted Gate-1 sector directly over its verified
+/// `NfCarrier` (integer state IDs + absorbed tick offsets, materializing only
+/// the final superposition).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CarrierEvolution {
+    pub vector: Superposition,
+    pub peak_support: usize,
+    pub reached: u64,
+    /// `Some((0, at))` = amplitude capacity at step `at`,
+    /// `Some((1, at))` = support cap exceeded at step `at`.
+    pub cap: Option<(usize, u64)>,
+}
+
+/// Evolve `nf_init()` for `steps` transitions directly on a verified Gate-1
+/// `NfCarrier`, matching `advance_absorbed` + `u` bit-identically.
+#[doc(hidden)]
+pub fn evolve_on_carrier(
+    carrier: &NfCarrier,
+    steps: u64,
+    support_cap: usize,
+) -> Result<CarrierEvolution, SemanticsError> {
+    let n_states = carrier.order.len();
+    debug_assert!(n_states > 0 && carrier.order[0] == nf_init());
+    let mut col_of = vec![u32::MAX; n_states];
+    for (ci, &(src, _)) in carrier.columns.iter().enumerate() {
+        col_of[src] = ci as u32;
+    }
+    let done_tick: Vec<Option<u64>> = carrier
+        .order
+        .iter()
+        .map(|s| match s {
+            NfState::Done { tick, .. } => Some(*tick),
+            _ => None,
+        })
+        .collect();
+
+    let mut cur: Vec<(usize, u64, Amp)> = vec![(0, 0, Amp::ONE)];
+    let mut next: Vec<(usize, u64, Amp)> = Vec::new();
+    let mut peak_support = 1usize;
+    let mut reached = steps;
+    let mut cap: Option<(usize, u64)> = None;
+
+    for at in 1..=steps {
+        // Absorbed fast jump (`advance_absorbed` parity).
+        if !cur.is_empty() && cur.iter().all(|&(id, _, _)| done_tick[id].is_some()) {
+            let rem = steps - at + 1;
+            let mut total = Amp::ZERO;
+            let mut norm_ok = true;
+            let mut all_ok = true;
+            for &(id, dt, amp) in &cur {
+                match amp.norm_sq().and_then(|ns| total.add(ns)) {
+                    Some(t) => total = t,
+                    None => {
+                        norm_ok = false;
+                        break;
+                    }
+                }
+                if amp.mul(Amp::ONE) != Some(amp)
+                    || done_tick[id]
+                        .unwrap()
+                        .checked_add(dt)
+                        .and_then(|t| t.checked_add(rem))
+                        .is_none()
+                {
+                    all_ok = false;
+                }
+            }
+            if !norm_ok {
+                cap = Some((0, at));
+                reached = at - 1;
+                break;
+            }
+            if all_ok {
+                for item in &mut cur {
+                    item.1 += rem;
+                }
+                break;
+            }
+        }
+
+        // Single-basis fast path (no allocations, no target map).
+        if cur.len() == 1 {
+            let (id, dt, amp) = cur[0];
+            let Some(source_norm) = amp.norm_sq() else {
+                cap = Some((0, at));
+                reached = at - 1;
+                break;
+            };
+            let ci = col_of[id];
+            if ci == u32::MAX {
+                if done_tick[id].is_none() {
+                    return Err(SemanticsError::NoTransition);
+                }
+                let Some(contrib) = amp.mul(Amp::ONE) else {
+                    cap = Some((0, at));
+                    reached = at - 1;
+                    break;
+                };
+                if contrib.is_zero() {
+                    if source_norm != Amp::ZERO {
+                        return Err(SemanticsError::NormLeak);
+                    }
+                    cur.clear();
+                } else {
+                    cur[0] = (id, dt + 1, contrib);
+                }
+                continue;
+            }
+            let rows = &carrier.columns[ci as usize].1;
+            if rows.is_empty() {
+                return Err(SemanticsError::NoTransition);
+            }
+            if rows.len() == 1 {
+                let (coeff, _, target) = &rows[0];
+                let Some(contrib) = amp.mul(*coeff) else {
+                    cap = Some((0, at));
+                    reached = at - 1;
+                    break;
+                };
+                if contrib.is_zero() {
+                    if source_norm != Amp::ZERO {
+                        return Err(SemanticsError::NormLeak);
+                    }
+                    cur.clear();
+                } else {
+                    if *coeff != Amp::ONE {
+                        let Some(tn) = contrib.norm_sq() else {
+                            cap = Some((0, at));
+                            reached = at - 1;
+                            break;
+                        };
+                        if tn != source_norm {
+                            return Err(SemanticsError::NormLeak);
+                        }
+                    }
+                    cur[0] = (*target, 0, contrib);
+                }
+                continue;
+            }
+        }
+
+        // Multi-basis or branching step.
+        let mut source_norm = Amp::ZERO;
+        let mut cap_fail = false;
+        for &(_, _, amp) in &cur {
+            match amp.norm_sq().and_then(|ns| source_norm.add(ns)) {
+                Some(t) => source_norm = t,
+                None => {
+                    cap_fail = true;
+                    break;
+                }
+            }
+        }
+        if cap_fail {
+            cap = Some((0, at));
+            reached = at - 1;
+            break;
+        }
+        next.clear();
+        let mut index_map: FastMap<(usize, u64), usize> = FastMap::default();
+        let use_map = cur.len() > 8;
+        'sources: for &(id, dt, amp) in &cur {
+            let ci = col_of[id];
+            if ci == u32::MAX {
+                if done_tick[id].is_none() {
+                    return Err(SemanticsError::NoTransition);
+                }
+                let Some(contrib) = amp.mul(Amp::ONE) else {
+                    cap_fail = true;
+                    break 'sources;
+                };
+                let key = (id, dt + 1);
+                if use_map {
+                    if let Some(&pos) = index_map.get(&key) {
+                        match next[pos].2.add(contrib) {
+                            Some(sum) => next[pos].2 = sum,
+                            None => {
+                                cap_fail = true;
+                                break 'sources;
+                            }
+                        }
+                    } else {
+                        index_map.insert(key, next.len());
+                        next.push((key.0, key.1, contrib));
+                    }
+                } else if let Some(slot) = next.iter_mut().find(|x| x.0 == key.0 && x.1 == key.1) {
+                    match slot.2.add(contrib) {
+                        Some(sum) => slot.2 = sum,
+                        None => {
+                            cap_fail = true;
+                            break 'sources;
+                        }
+                    }
+                } else {
+                    next.push((key.0, key.1, contrib));
+                }
+            } else {
+                let rows = &carrier.columns[ci as usize].1;
+                if rows.is_empty() {
+                    return Err(SemanticsError::NoTransition);
+                }
+                for &(coeff, _, target) in rows {
+                    let Some(contrib) = amp.mul(coeff) else {
+                        cap_fail = true;
+                        break 'sources;
+                    };
+                    let key = (target, 0u64);
+                    if use_map {
+                        if let Some(&pos) = index_map.get(&key) {
+                            match next[pos].2.add(contrib) {
+                                Some(sum) => next[pos].2 = sum,
+                                None => {
+                                    cap_fail = true;
+                                    break 'sources;
+                                }
+                            }
+                        } else {
+                            index_map.insert(key, next.len());
+                            next.push((key.0, key.1, contrib));
+                        }
+                    } else if let Some(slot) =
+                        next.iter_mut().find(|x| x.0 == key.0 && x.1 == key.1)
+                    {
+                        match slot.2.add(contrib) {
+                            Some(sum) => slot.2 = sum,
+                            None => {
+                                cap_fail = true;
+                                break 'sources;
+                            }
+                        }
+                    } else {
+                        next.push((key.0, key.1, contrib));
+                    }
+                }
+            }
+        }
+        if cap_fail {
+            cap = Some((0, at));
+            reached = at - 1;
+            break;
+        }
+        next.retain(|x| !x.2.is_zero());
+        let mut target_norm = Amp::ZERO;
+        for &(_, _, amp) in &next {
+            match amp.norm_sq().and_then(|ns| target_norm.add(ns)) {
+                Some(t) => target_norm = t,
+                None => {
+                    cap_fail = true;
+                    break;
+                }
+            }
+        }
+        if cap_fail {
+            cap = Some((0, at));
+            reached = at - 1;
+            break;
+        }
+        if target_norm != source_norm {
+            return Err(SemanticsError::NormLeak);
+        }
+        peak_support = peak_support.max(next.len());
+        if next.len() > support_cap {
+            cap = Some((1, at));
+            reached = at - 1;
+            break;
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    let vector = cur
+        .into_iter()
+        .map(|(id, dt, amp)| {
+            let live = match (&carrier.order[id], dt) {
+                (s, 0) => s.clone(),
+                (NfState::Done { terminal, tick }, dt) => NfState::Done {
+                    terminal: terminal.clone(),
+                    tick: tick + dt,
+                },
+                _ => unreachable!("only Done states advance extra_tick"),
+            };
+            (BasisState::Admitted(live), amp)
+        })
+        .collect();
+    Ok(CarrierEvolution {
+        vector,
+        peak_support,
+        reached,
+        cap,
+    })
 }
 
 /// `U^ticks` on a vector `U` has fully absorbed, without stepping it.

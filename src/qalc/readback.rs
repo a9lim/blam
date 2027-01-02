@@ -90,13 +90,16 @@ impl From<super::kernel::Defect> for ComposedDefect {
     }
 }
 
-fn det(rule: &'static str, s: NfState) -> Vec<NfRow> {
-    vec![NfRow {
+use super::kernel::{StepRows, StepRowsOrVec};
+
+#[inline]
+fn det(rule: &'static str, s: NfState) -> StepRows<NfRow> {
+    StepRows::One(NfRow {
         sign: 1,
         dk: 0,
         rule: Cow::Borrowed(rule),
         state: s,
-    }]
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -249,21 +252,48 @@ fn holes(tree: &Nf) -> Vec<Path> {
 }
 
 /// Does `tree` contain an open hole? `!holes(tree).is_empty()` without
-/// building the address list.
+/// building the address list or heap-allocating on trees of depth ≤ 32.
 fn has_hole(tree: &Nf) -> bool {
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
+    match tree {
+        Nf::Hole { .. } => return true,
+        Nf::Var(_) | Nf::Gate(_) => return false,
+        _ => {}
+    }
+    let mut stack: [&Nf; 32] = [tree; 32];
+    let mut sp = 1usize;
+    let mut overflow: Vec<&Nf> = Vec::new();
+    loop {
+        let node = if let Some(n) = overflow.pop() {
+            n
+        } else if sp > 0 {
+            sp -= 1;
+            stack[sp]
+        } else {
+            return false;
+        };
         match node {
             Nf::Hole { .. } => return true,
-            Nf::Lam(b) => stack.push(b),
+            Nf::Lam(b) => {
+                if sp < stack.len() {
+                    stack[sp] = b;
+                    sp += 1;
+                } else {
+                    overflow.push(b);
+                }
+            }
             Nf::App(f, a) => {
-                stack.push(a);
-                stack.push(f);
+                if sp + 2 <= stack.len() {
+                    stack[sp] = a;
+                    stack[sp + 1] = f;
+                    sp += 2;
+                } else {
+                    overflow.push(a);
+                    overflow.push(f);
+                }
             }
             Nf::Var(_) | Nf::Gate(_) => {}
         }
     }
-    false
 }
 
 fn leading_lambdas(tree: &Nf) -> usize {
@@ -787,19 +817,47 @@ fn neutral_probe_shape<'a>(
 // ---------------------------------------------------------------------------
 // Error landings.
 
-fn error_row(rule: &'static str, token: &RunCore, z: &Shared<Zipper>) -> Vec<NfRow> {
-    vec![NfRow {
+/// Single-allocation `path.clone(); path.push(d)`.
+#[inline]
+fn push_path(path: &[Dir], d: Dir) -> Path {
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.extend_from_slice(path);
+    out.push(d);
+    out
+}
+
+/// Single-allocation prepend of one `TapeEntry` onto `tape`.
+#[inline]
+fn cons_tape(head: TapeEntry, tail: &[TapeEntry]) -> Vec<TapeEntry> {
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    out.push(head);
+    out.extend_from_slice(tail);
+    out
+}
+
+/// Single-allocation prepend of one `LogEntry` onto `log`.
+#[inline]
+fn cons_log(head: LogEntry, tail: &[LogEntry]) -> Vec<LogEntry> {
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    out.push(head);
+    out.extend_from_slice(tail);
+    out
+}
+
+#[inline]
+fn error_row(rule: &'static str, token: &RunCore, z: &Shared<Zipper>) -> StepRows<NfRow> {
+    StepRows::One(NfRow {
         sign: 1,
         dk: 0,
         rule: Cow::Owned(format!("error-{rule}")),
         state: NfState::RunDone(NfTerminal::Error {
             kind: ErrorKind::Typed(rule.to_string()),
-            garbage: ErrorGarbage::Composed {
+            garbage: Box::new(ErrorGarbage::Composed {
                 token: token.clone(),
                 zipper: z.clone(),
-            },
+            }),
         }),
-    }]
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -838,12 +896,17 @@ pub fn nf_init() -> NfState {
 
 /// One composed step before totalization — the reference's
 /// `_nf_step_partial`, arm for arm.
-fn nf_step_partial(
+///
+/// When `REACHABLE = true` (carrier/Gram/evolution starting from `nf_init()`),
+/// reachable composed states are guaranteed to carry valid output-tree paths
+/// and no stray plain `Bullet` entries, letting us skip redundant O(L) tape
+/// scans before falling through to the kernel.
+fn nf_step_partial<const REACHABLE: bool>(
     machine: MachineKind,
     term: &Term,
     state: &NfState,
     cert: Option<&CertEntries>,
-) -> Result<Vec<NfRow>, ComposedDefect> {
+) -> Result<StepRows<NfRow>, ComposedDefect> {
     let (token, zipper) = match state {
         NfState::Done { terminal, tick } => {
             return Ok(det(
@@ -872,28 +935,37 @@ fn nf_step_partial(
     // deliberately fall through to the ordinary adapter, whose selected
     // kernel delegate types their landing exactly like the Python wrapper.
     if machine == MachineKind::Gate2 {
-        let plain = kernel_token(token);
-        let custom = super::shadow::finish_stage(&plain)
-            .or_else(|| super::shadow::deliver_port(term, &plain).map(super::shadow::split_rows));
-        if let Some(rows) = custom {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let super::state::KState::Run(target) = row.state else {
-                    out.clear();
-                    break;
-                };
-                out.push(NfRow {
-                    sign: row.sign,
-                    dk: row.dk,
-                    rule: Cow::Borrowed(row.rule),
-                    state: NfState::Run(NfRun {
-                        token: composed_token(target),
-                        zipper: zipper.clone(),
-                    }),
-                });
-            }
-            if !out.is_empty() {
-                return Ok(out);
+        let may_stage = matches!(token.ks.first(), Some(super::mark::KsHead::CnotStage(_)));
+        let may_deliver = token.d == Vert::U
+            && matches!(token.tape.first(), Some(TapeEntry::Lp(_)))
+            && !token.ks.is_empty();
+        if may_stage || may_deliver {
+            let plain = kernel_token(token);
+            let custom = super::shadow::finish_stage(&plain).or_else(|| {
+                super::shadow::deliver_port(term, &plain).map(super::shadow::split_rows)
+            });
+            if let Some(rows) = custom {
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let super::state::KState::Run(target) = row.state else {
+                        out.clear();
+                        break;
+                    };
+                    out.push(NfRow {
+                        sign: row.sign,
+                        dk: row.dk,
+                        rule: Cow::Borrowed(row.rule),
+                        state: NfState::Run(NfRun {
+                            token: composed_token(target),
+                            zipper: zipper.clone(),
+                        }),
+                    });
+                }
+                match StepRows::from_vec(out) {
+                    StepRowsOrVec::Inline(StepRows::Empty) => {}
+                    StepRowsOrVec::Inline(rows) => return Ok(rows),
+                    StepRowsOrVec::Many => unreachable!("shadow stage/deliver emits <= 2 rows"),
+                }
             }
         }
     }
@@ -1137,7 +1209,10 @@ fn nf_step_partial(
 
     // Bound head: record the de Bruijn head and reserve its argument
     // holes; the ordinary bt2/ascend path then reaches those arguments.
-    if token.d == Vert::U {
+    // Guard on `!zipper.binders.is_empty()` first: when no lambda has been
+    // emitted, `binder_index` can never match, skipping `head_shape` and
+    // `token.path`/`token.log` clones on 100% of pre-emission steps.
+    if token.d == Vert::U && !zipper.binders.is_empty() {
         if let (Some(shape), Some(cursor)) = (head_shape(term, token), &zipper.cursor) {
             let (_leading, _lp, arity, rb) = shape;
             let identity = BinderIdentity::Source {
@@ -1180,15 +1255,11 @@ fn nf_step_partial(
     // Typed application transport: one persistent BA alphabet for every
     // lambda-IAM bullet.
     if token.d == Vert::D && matches!(code, Term::App(..)) {
-        let mut path = token.path.clone();
-        path.push(Dir::F);
-        let mut tape = vec![TapeEntry::BulletBa];
-        tape.extend_from_slice(&token.tape);
         let token2 = RunCore {
-            path,
+            path: push_path(&token.path, Dir::F),
             d: Vert::D,
             log: token.log.clone(),
-            tape,
+            tape: cons_tape(TapeEntry::BulletBa, &token.tape),
             vb: token.vb,
             rs: token.rs.clone(),
             ks: token.ks.clone(),
@@ -1206,10 +1277,8 @@ fn nf_step_partial(
         && matches!(code, Term::Lam(_))
         && matches!(token.tape.first(), Some(TapeEntry::BulletBa))
     {
-        let mut path = token.path.clone();
-        path.push(Dir::B);
         let token2 = RunCore {
-            path,
+            path: push_path(&token.path, Dir::B),
             d: Vert::D,
             log: token.log.clone(),
             tape: token.tape[1..].to_vec(),
@@ -1252,9 +1321,10 @@ fn nf_step_partial(
         };
         let parent_rb = parent_rb.clone();
         let parent_tail = replace_rb(&token.tape[1..], &parent_rb, parent_rb2)?;
-        let mut log = vec![LogEntry::Rbl(address.into())];
-        log.extend_from_slice(&token.log);
-        let mut tape = vec![TapeEntry::Rb(child_rb.into()), TapeEntry::BulletBa];
+        let log = cons_log(LogEntry::Rbl(address.into()), &token.log);
+        let mut tape = Vec::with_capacity(parent_tail.len() + 2);
+        tape.push(TapeEntry::Rb(child_rb.into()));
+        tape.push(TapeEntry::BulletBa);
         tape.extend(parent_tail);
         let token2 = RunCore {
             path: argument_path,
@@ -1278,13 +1348,11 @@ fn nf_step_partial(
     // share the λIAM marker.
     if token.d == Vert::U && token.path.last() == Some(&Dir::B) {
         let path = token.path[..token.path.len() - 1].to_vec();
-        let mut tape = vec![TapeEntry::BulletBa];
-        tape.extend_from_slice(&token.tape);
         let token2 = RunCore {
             path,
             d: Vert::U,
             log: token.log.clone(),
-            tape,
+            tape: cons_tape(TapeEntry::BulletBa, &token.tape),
             vb: token.vb,
             rs: token.rs.clone(),
             ks: token.ks.clone(),
@@ -1320,90 +1388,119 @@ fn nf_step_partial(
         ));
     }
 
-    // A completed child returns forward.
-    if let Some((prefix, rb, tail)) = first_rb(&token.tape) {
-        let subtree_closed = !has_hole(at(&zipper.tree, &rb.output)?);
-        let lambdas_match = !prefix.iter().all(|e| matches!(e, TapeEntry::BulletBa))
-            || leading_lambdas(at(&zipper.tree, &rb.output)?) == prefix.len();
-        let at_scope_root = token.d == Vert::U && token.path == rb.code;
-        if at_scope_root && subtree_closed && lambdas_match && rb.pending.is_empty() {
-            if rb.code.is_empty()
-                && token.log.is_empty()
-                && tail.is_empty()
-                && token.vb.is_none()
-                && rb.depth as usize == leading_lambdas(&zipper.tree)
+    // A completed child returns forward. For arbitrary totalization probes
+    // (`REACHABLE = false`), validate `at(&zipper.tree, &rb.output)?` first to
+    // preserve exact `PathOffTree` fault ordering. On reachable states
+    // (`REACHABLE = true`), skip the O(L) `first_rb` scan on `Vert::D`.
+    if !REACHABLE || token.d == Vert::U {
+        if let Some((prefix, rb, tail)) = first_rb(&token.tape) {
+            let sub = at(&zipper.tree, &rb.output)?;
+            if token.d == Vert::U
+                && rb.pending.is_empty()
+                && token.path == rb.code
+                && !has_hole(sub)
             {
-                let garbage = terminal_garbage(token, rb, prefix, zipper);
-                return Ok(det(
-                    "rootdone",
-                    NfState::RunDone(NfTerminal::Halt {
-                        output: zipper.tree.clone(),
-                        garbage,
-                    }),
-                ));
-            }
-            if let Some(returned) = return_successor(token, zipper)? {
-                return Ok(det("return", NfState::Run(returned)));
+                let lambdas_match = !prefix.iter().all(|e| matches!(e, TapeEntry::BulletBa))
+                    || leading_lambdas(sub) == prefix.len();
+                if lambdas_match {
+                    if rb.code.is_empty()
+                        && token.log.is_empty()
+                        && tail.is_empty()
+                        && token.vb.is_none()
+                        && rb.depth as usize == leading_lambdas(&zipper.tree)
+                    {
+                        let garbage = terminal_garbage(token, rb, prefix, zipper);
+                        return Ok(det(
+                            "rootdone",
+                            NfState::RunDone(NfTerminal::Halt {
+                                output: zipper.tree.clone(),
+                                garbage,
+                            }),
+                        ));
+                    }
+                    if let Some(returned) = return_successor(token, zipper)? {
+                        return Ok(det("return", NfState::Run(returned)));
+                    }
+                }
             }
         }
     }
 
-    // Kernel steps see exactly their audited plain-bullet alphabet.
-    let rows = with_kernel_state(token, |kernel_state| match machine {
-        MachineKind::Gate1 => step(term, kernel_state, cert),
-        MachineKind::Gate2 => super::shadow::step(term, kernel_state, cert),
-    })?;
-    if rows.is_empty() {
-        return Ok(error_row("stuck", token, zipper));
-    }
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
+    // Kernel steps: for Gate 1 with pure composed tapes (no stray plain
+    // `Bullet`, guaranteed on every reachable composed state), run the
+    // composed-alphabet kernel directly — passing the already-resolved `code`.
+    let direct_composed = machine == MachineKind::Gate1
+        && (REACHABLE || !token.tape.iter().any(|e| matches!(e, TapeEntry::Bullet)));
+    let convert_row = |r: super::kernel::Row| -> NfRow {
         match r.state {
-            super::state::KState::Run(target) => out.push(NfRow {
+            super::state::KState::Run(target) => NfRow {
                 sign: r.sign,
                 dk: r.dk,
                 rule: Cow::Borrowed(r.rule),
                 state: NfState::Run(NfRun {
-                    token: composed_token(target),
+                    token: if direct_composed {
+                        target
+                    } else {
+                        composed_token(target)
+                    },
                     zipper: zipper.clone(),
                 }),
-            }),
+            },
             super::state::KState::RunDone { kind, residue } => {
                 let kind_str = if kind == Kind::Err {
                     r.rule.to_string()
                 } else {
                     kind.token().to_string()
                 };
-                out.push(NfRow {
+                NfRow {
                     sign: r.sign,
                     dk: r.dk,
                     rule: Cow::Owned(format!("error-{}", r.rule)),
                     state: NfState::RunDone(NfTerminal::Error {
                         kind: ErrorKind::Typed(kind_str),
-                        garbage: ErrorGarbage::Kernel {
+                        garbage: Box::new(ErrorGarbage::Kernel {
                             token: token.clone(),
                             zipper: zipper.clone(),
                             residue,
-                        },
+                        }),
                     }),
-                });
+                }
             }
-            target @ super::state::KState::Done { .. } => out.push(NfRow {
+            target @ super::state::KState::Done { .. } => NfRow {
                 sign: r.sign,
                 dk: r.dk,
                 rule: Cow::Borrowed("error-invalid-kernel-target"),
                 state: NfState::RunDone(NfTerminal::Error {
                     kind: ErrorKind::Typed("invalid-kernel-target".to_string()),
-                    garbage: ErrorGarbage::InvalidKernelTarget {
+                    garbage: Box::new(ErrorGarbage::InvalidKernelTarget {
                         token: token.clone(),
                         zipper: zipper.clone(),
                         target: Box::new(target),
-                    },
+                    }),
                 }),
-            }),
+            },
         }
+    };
+    if direct_composed {
+        let rows = super::kernel::step_composed_at(term, code, token, cert)?;
+        return Ok(match rows {
+            StepRows::Empty => error_row("stuck", token, zipper),
+            StepRows::One(r) => StepRows::One(convert_row(r)),
+            StepRows::Two(r0, r1) => StepRows::Two(convert_row(r0), convert_row(r1)),
+        });
     }
-    Ok(out)
+    let rows = with_kernel_state(token, |kernel_state| match machine {
+        MachineKind::Gate1 => step(term, kernel_state, cert),
+        MachineKind::Gate2 => super::shadow::step(term, kernel_state, cert),
+    })?;
+    match StepRows::from_vec(rows) {
+        StepRowsOrVec::Inline(StepRows::Empty) => Ok(error_row("stuck", token, zipper)),
+        StepRowsOrVec::Inline(StepRows::One(r)) => Ok(StepRows::One(convert_row(r))),
+        StepRowsOrVec::Inline(StepRows::Two(r0, r1)) => {
+            Ok(StepRows::Two(convert_row(r0), convert_row(r1)))
+        }
+        StepRowsOrVec::Many => unreachable!("kernel/shadow steps emit at most 2 rows"),
+    }
 }
 
 /// Compute RETURN alone, without re-entering the dispatcher.
@@ -1881,6 +1978,29 @@ pub fn nf_step(term: &Term, state: &NfState, cert: Option<&CertEntries>) -> Vec<
     nf_step_with(MachineKind::Gate1, term, state, cert)
 }
 
+#[inline]
+pub(super) fn nf_step_with_inline<const REACHABLE: bool>(
+    machine: MachineKind,
+    term: &Term,
+    state: &NfState,
+    cert: Option<&CertEntries>,
+) -> StepRows<NfRow> {
+    match nf_step_partial::<REACHABLE>(machine, term, state, cert) {
+        Ok(rows) => rows,
+        Err(_defect) => StepRows::One(NfRow {
+            sign: 1,
+            dk: 0,
+            rule: Cow::Borrowed("error-machine-exception"),
+            state: NfState::RunDone(NfTerminal::Error {
+                kind: ErrorKind::Fault("host-fault".to_string()),
+                garbage: Box::new(ErrorGarbage::Fault {
+                    source: Box::new(state.clone()),
+                }),
+            }),
+        }),
+    }
+}
+
 /// Totalized composed step under an explicit machine table.
 pub fn nf_step_with(
     machine: MachineKind,
@@ -1888,20 +2008,7 @@ pub fn nf_step_with(
     state: &NfState,
     cert: Option<&CertEntries>,
 ) -> Vec<NfRow> {
-    match nf_step_partial(machine, term, state, cert) {
-        Ok(rows) => rows,
-        Err(_defect) => vec![NfRow {
-            sign: 1,
-            dk: 0,
-            rule: Cow::Borrowed("error-machine-exception"),
-            state: NfState::RunDone(NfTerminal::Error {
-                kind: ErrorKind::Fault("host-fault".to_string()),
-                garbage: ErrorGarbage::Fault {
-                    source: Box::new(state.clone()),
-                },
-            }),
-        }],
-    }
+    nf_step_with_inline::<false>(machine, term, state, cert).into_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -1948,21 +2055,50 @@ fn nf_step_amp(
         .collect()
 }
 
-/// [`nf_step_amp`] for the carrier walks, without re-collecting the rows:
-/// every coefficient is computed first, so a Capacity refusal still
-/// precedes any row being consumed, and the caller then reads each row's
-/// coefficient with [`row_coefficient`].
+/// Check whether an edge row's coefficient is compile-time infallible.
+#[inline(always)]
+fn coeff_infallible(r: &NfRow) -> bool {
+    r.dk <= 1 && (r.rule != "fire-t1" || (r.sign >= 0 && r.dk == 0))
+}
+
+/// [`nf_step_amp`] for the carrier walks, without heap-allocating `Vec<NfRow>`:
+/// every coefficient is validated before any row is consumed.
+#[inline]
+fn nf_step_checked_inline(
+    machine: MachineKind,
+    term: &Term,
+    s: &NfState,
+    cert: Option<&CertEntries>,
+) -> Result<StepRows<NfRow>, NfError> {
+    let rows = nf_step_with_inline::<true>(machine, term, s, cert);
+    match &rows {
+        StepRows::Empty => {}
+        StepRows::One(r) => {
+            if !coeff_infallible(r) {
+                super::kernel::edge_coefficient(r.sign, r.dk, &r.rule).ok_or(NfError::Capacity)?;
+            }
+        }
+        StepRows::Two(r0, r1) => {
+            if !coeff_infallible(r0) {
+                super::kernel::edge_coefficient(r0.sign, r0.dk, &r0.rule)
+                    .ok_or(NfError::Capacity)?;
+            }
+            if !coeff_infallible(r1) {
+                super::kernel::edge_coefficient(r1.sign, r1.dk, &r1.rule)
+                    .ok_or(NfError::Capacity)?;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn nf_step_checked(
     machine: MachineKind,
     term: &Term,
     s: &NfState,
     cert: Option<&CertEntries>,
 ) -> Result<Vec<NfRow>, NfError> {
-    let rows = nf_step_with(machine, term, s, cert);
-    for r in &rows {
-        super::kernel::edge_coefficient(r.sign, r.dk, &r.rule).ok_or(NfError::Capacity)?;
-    }
-    Ok(rows)
+    nf_step_checked_inline(machine, term, s, cert).map(StepRows::into_vec)
 }
 
 /// The edge coefficient of a row [`nf_step_checked`] already accepted.
@@ -2040,22 +2176,77 @@ pub struct NfCarrier {
 }
 
 #[derive(Default)]
+enum Incoming {
+    #[default]
+    Empty,
+    One(usize, Amp),
+    Many(Vec<(usize, Amp)>),
+}
+
+impl Incoming {
+    #[inline]
+    fn push(&mut self, source: usize, coefficient: Amp) {
+        match self {
+            Incoming::Empty => *self = Incoming::One(source, coefficient),
+            Incoming::One(s0, c0) => {
+                *self = Incoming::Many(vec![(*s0, *c0), (source, coefficient)]);
+            }
+            Incoming::Many(v) => v.push((source, coefficient)),
+        }
+    }
+}
+
+#[derive(Default)]
 struct GramAccumulator {
-    incoming: HashMap<usize, Vec<(usize, Amp)>>,
+    incoming: Vec<Incoming>,
     nonunit: usize,
 }
 
 impl GramAccumulator {
-    fn push_column(&mut self, source: usize, column: Vec<(usize, Amp)>) -> Result<(), NfError> {
+    fn with_capacity(basis: usize) -> Self {
+        let mut incoming = Vec::with_capacity(basis);
+        incoming.resize_with(basis, Incoming::default);
+        Self {
+            incoming,
+            nonunit: 0,
+        }
+    }
+
+    #[inline]
+    fn push_edge(&mut self, target: usize, source: usize, coefficient: Amp) {
+        if target >= self.incoming.len() {
+            self.incoming.resize_with(target + 1, Incoming::default);
+        }
+        self.incoming[target].push(source, coefficient);
+    }
+
+    #[inline]
+    fn push_single(
+        &mut self,
+        source: usize,
+        target: usize,
+        coefficient: Amp,
+    ) -> Result<(), NfError> {
+        let unit = if coefficient == Amp::ONE {
+            true
+        } else {
+            coefficient.norm_sq().ok_or(NfError::Capacity)? == Amp::ONE
+        };
+        self.nonunit += usize::from(!unit);
+        self.push_edge(target, source, coefficient);
+        Ok(())
+    }
+
+    fn push_column(&mut self, source: usize, column: &[(usize, Amp)]) -> Result<(), NfError> {
+        if let &[(target, coefficient)] = column {
+            return self.push_single(source, target, coefficient);
+        }
         let mut norm = Amp::ZERO;
-        for (target, coefficient) in column {
+        for &(target, coefficient) in column {
             norm = norm
                 .add(coefficient.norm_sq().ok_or(NfError::Capacity)?)
                 .ok_or(NfError::Capacity)?;
-            self.incoming
-                .entry(target)
-                .or_default()
-                .push((source, coefficient));
+            self.push_edge(target, source, coefficient);
         }
         self.nonunit += usize::from(norm != Amp::ONE);
         Ok(())
@@ -2063,7 +2254,10 @@ impl GramAccumulator {
 
     fn finish(self, basis: usize) -> Result<super::kernel::GramReport, NfError> {
         let mut dots: HashMap<(usize, usize), Amp> = HashMap::default();
-        for columns in self.incoming.values() {
+        for inc in &self.incoming {
+            let Incoming::Many(columns) = inc else {
+                continue;
+            };
             for (left_at, (left, left_coefficient)) in columns.iter().enumerate() {
                 for (right, right_coefficient) in &columns[left_at + 1..] {
                     if left == right {
@@ -2115,19 +2309,33 @@ impl CarrierIndex {
 /// This is algebraically identical to [`nf_gram`] on the same cut, but avoids
 /// rebuilding the reachable graph during Gate-1 admission.
 pub fn nf_gram_from_carrier(carrier: &NfCarrier) -> Result<super::kernel::GramReport, NfError> {
-    let mut gram = GramAccumulator::default();
+    let mut gram = GramAccumulator::with_capacity(carrier.order.len());
+    let mut column: Vec<(usize, Amp)> = Vec::new();
     for (source, rows) in &carrier.columns {
-        let mut column: Vec<(usize, Amp)> = Vec::new();
-        let mut col_index: HashMap<usize, usize> = HashMap::default();
-        for (coefficient, _rule, target) in rows {
-            if let Some(&at) = col_index.get(target) {
-                column[at].1 = column[at].1.add(*coefficient).ok_or(NfError::Capacity)?;
-            } else {
-                col_index.insert(*target, column.len());
-                column.push((*target, *coefficient));
+        match rows.as_slice() {
+            [(coefficient, _, target)] => {
+                gram.push_single(*source, *target, *coefficient)?;
+            }
+            [(c0, _, t0), (c1, _, t1)] => {
+                if t0 == t1 {
+                    let sum = c0.add(*c1).ok_or(NfError::Capacity)?;
+                    gram.push_single(*source, *t0, sum)?;
+                } else {
+                    gram.push_column(*source, &[(*t0, *c0), (*t1, *c1)])?;
+                }
+            }
+            _ => {
+                column.clear();
+                for (coefficient, _rule, target) in rows {
+                    if let Some(slot) = column.iter_mut().find(|(t, _)| *t == *target) {
+                        slot.1 = slot.1.add(*coefficient).ok_or(NfError::Capacity)?;
+                    } else {
+                        column.push((*target, *coefficient));
+                    }
+                }
+                gram.push_column(*source, &column)?;
             }
         }
-        gram.push_column(*source, column)?;
     }
     gram.finish(carrier.order.len())
 }
@@ -2141,6 +2349,594 @@ pub fn nf_carrier_and_columns(
     nf_carrier_and_columns_with(MachineKind::Gate1, term, cert, tick_depth, state_cap)
 }
 
+/// Compact edge stored during carrier BFS (32 bytes vs 112 bytes for `ColRow`).
+/// Expanded to `ColRow` only if the carrier closes within `state_cap`.
+type CompactRow = (i8, u8, Cow<'static, str>, u32);
+
+/// Per-worker reusable carrier BFS buffers so consecutive 300k-state
+/// conservative retries reuse already-mapped pages instead of hammering
+/// `mmap`/`vm_fault`/`munmap`.
+struct CarrierScratch {
+    index: CarrierIndex,
+    order: Vec<NfState>,
+    flat_rows: Vec<CompactRow>,
+    col_spans: Vec<(usize, u32)>,
+}
+
+impl CarrierScratch {
+    fn new() -> Self {
+        Self {
+            index: CarrierIndex::new(),
+            order: Vec::new(),
+            flat_rows: Vec::new(),
+            col_spans: Vec::new(),
+        }
+    }
+
+    fn clear_capped(&mut self, max_keep: usize) {
+        self.order.clear();
+        if self.order.capacity() > max_keep {
+            self.order = Vec::new();
+        }
+        self.flat_rows.clear();
+        if self.flat_rows.capacity() > max_keep {
+            self.flat_rows = Vec::new();
+        }
+        self.col_spans.clear();
+        if self.col_spans.capacity() > max_keep {
+            self.col_spans = Vec::new();
+        }
+        self.index.0.reset_capped(max_keep);
+    }
+}
+
+thread_local! {
+    static CARRIER_SCRATCH: std::cell::RefCell<CarrierScratch> =
+        std::cell::RefCell::new(CarrierScratch::new());
+}
+
+/// Reserve at most `cap_limit` when growing a carrier buffer so a `state_cap`
+/// of 300,000 doesn't trigger a 262,144 -> 524,288 doubling overshoot right
+/// before aborting at 300,001.
+#[inline]
+fn push_capped<T>(v: &mut Vec<T>, item: T, cap_limit: usize) {
+    if v.len() == v.capacity() && v.capacity() < cap_limit {
+        let next = (v.capacity().max(8).saturating_mul(2)).min(cap_limit);
+        v.reserve_exact(next - v.len());
+    }
+    v.push(item);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation arena-backed classical/vlam fast path for `nf_carrier_closes`.
+//
+// Almost all 300k-state canonical retries in `qalc census` are purely classical
+// divergers (`b1`/`b2`/`b3`/`b4`/`var`/`arg`/`bt1`/`bt2` + optional leading
+// `vlam`) that never touch a quantum gate, RS/KS register, or non-vlam readback
+// rule. Running this deterministic trajectory in reusable flat `Copy` bump
+// arenas eliminates ~300k × 6 malloc/free cycles, ~7.5M Arc clones/drops, and
+// ~24% Drop teardown time per cap-out retry, while falling back cleanly (`None`)
+// to the general `nf_carrier_closes` on any non-classical rule, cycle, or
+// boundary condition.
+
+#[derive(Clone, Copy)]
+enum FlatKind {
+    App { f: u16, a: u16 },
+    Lam { b: u16 },
+    Var { binder: u16, var_level: u16 },
+    Gate(GateName),
+}
+
+#[derive(Clone, Copy)]
+struct FlatNode {
+    kind: FlatKind,
+    parent: u16,
+    dir: Dir,
+}
+
+struct CompiledTerm {
+    nodes: Vec<FlatNode>,
+}
+
+impl CompiledTerm {
+    fn build(term: &Term) -> Option<Self> {
+        let mut nodes = Vec::with_capacity(32);
+        let mut binders: Vec<u16> = Vec::with_capacity(16);
+        let mut levels: Vec<u16> = Vec::with_capacity(16);
+        fn visit(
+            t: &Term,
+            parent: u16,
+            dir: Dir,
+            cur_level: u16,
+            binders: &mut Vec<u16>,
+            levels: &mut Vec<u16>,
+            nodes: &mut Vec<FlatNode>,
+        ) -> Option<u16> {
+            let id = u16::try_from(nodes.len()).ok()?;
+            nodes.push(FlatNode {
+                kind: FlatKind::Gate(GateName::H),
+                parent,
+                dir,
+            });
+            let kind = match t {
+                Term::App(f, a) => {
+                    let fi = visit(f, id, Dir::F, cur_level, binders, levels, nodes)?;
+                    let ai = visit(a, id, Dir::A, cur_level + 1, binders, levels, nodes)?;
+                    FlatKind::App { f: fi, a: ai }
+                }
+                Term::Lam(b) => {
+                    binders.push(id);
+                    levels.push(cur_level);
+                    let bi = visit(b, id, Dir::B, cur_level, binders, levels, nodes)?;
+                    binders.pop();
+                    levels.pop();
+                    FlatKind::Lam { b: bi }
+                }
+                Term::Var(idx) => {
+                    let idx = *idx as usize;
+                    if idx == 0 || idx > binders.len() {
+                        FlatKind::Var {
+                            binder: u16::MAX,
+                            var_level: 0,
+                        }
+                    } else {
+                        let slot = binders.len() - idx;
+                        FlatKind::Var {
+                            binder: binders[slot],
+                            var_level: cur_level - levels[slot],
+                        }
+                    }
+                }
+                Term::Gate(g) => FlatKind::Gate(*g),
+            };
+            nodes[id as usize].kind = kind;
+            Some(id)
+        }
+        visit(
+            term,
+            u16::MAX,
+            Dir::F,
+            0,
+            &mut binders,
+            &mut levels,
+            &mut nodes,
+        )?;
+        Some(Self { nodes })
+    }
+}
+
+const FAST_BULLET: u32 = u32::MAX;
+const FAST_GAM_H: u32 = u32::MAX - 1;
+const FAST_GAM_T: u32 = u32::MAX - 2;
+const FAST_MU_H: u32 = u32::MAX - 3;
+const FAST_MU_T: u32 = u32::MAX - 4;
+/// Any tape/log entry id below this sentinel is a 1-based `FastLp` index.
+const FAST_SENTINEL: u32 = FAST_MU_T;
+const FAST_EMPTY: u32 = 0;
+
+#[derive(Clone, Copy)]
+struct FastTapeNode {
+    /// `FAST_BULLET` / `FAST_GAM_*` / `FAST_MU_*`, else 1-based `FastLp` index.
+    head: u32,
+    tail: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FastLogNode {
+    /// `FAST_GAM_*` or 1-based `FastLp` index.
+    lp: u32,
+    tail: u32,
+    len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FastLp {
+    occ: u16,
+    slice_len: u16,
+    log_head: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FastState {
+    node: u16,
+    lam_depth: u16,
+    d: u8,
+    log: u32,
+    tape: u32,
+}
+
+struct FastCarrierScratch {
+    tapes: Vec<FastTapeNode>,
+    logs: Vec<FastLogNode>,
+    lps: Vec<FastLp>,
+    scratch_lps: Vec<u32>,
+}
+
+impl FastCarrierScratch {
+    fn new() -> Self {
+        Self {
+            tapes: Vec::new(),
+            logs: Vec::new(),
+            lps: Vec::new(),
+            scratch_lps: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tapes.clear();
+        if self.tapes.capacity() > (1 << 20) {
+            self.tapes = Vec::new();
+        }
+        self.logs.clear();
+        if self.logs.capacity() > (1 << 20) {
+            self.logs = Vec::new();
+        }
+        self.lps.clear();
+        if self.lps.capacity() > (1 << 20) {
+            self.lps = Vec::new();
+        }
+        // Index 0 is sentinel `FAST_EMPTY`.
+        self.tapes.push(FastTapeNode { head: 0, tail: 0 });
+        self.logs.push(FastLogNode {
+            lp: 0,
+            tail: 0,
+            len: 0,
+        });
+        self.lps.push(FastLp {
+            occ: 0,
+            slice_len: 0,
+            log_head: 0,
+        });
+    }
+
+    #[inline(always)]
+    fn push_tape(&mut self, head: u32, tail: u32) -> u32 {
+        let id = self.tapes.len() as u32;
+        self.tapes.push(FastTapeNode { head, tail });
+        id
+    }
+
+    #[inline(always)]
+    fn push_log(&mut self, lp: u32, tail: u32) -> u32 {
+        let len = self.logs[tail as usize].len + 1;
+        let id = self.logs.len() as u32;
+        self.logs.push(FastLogNode { lp, tail, len });
+        id
+    }
+
+    #[inline(always)]
+    fn push_lp(&mut self, occ: u16, log_head: u32, slice_len: u16) -> u32 {
+        let id = self.lps.len() as u32;
+        self.lps.push(FastLp {
+            occ,
+            slice_len,
+            log_head,
+        });
+        id
+    }
+}
+
+thread_local! {
+    static FAST_CARRIER_SCRATCH: std::cell::RefCell<FastCarrierScratch> =
+        std::cell::RefCell::new(FastCarrierScratch::new());
+}
+
+/// Fast hash-free deterministic cap-out detector over the injective 10-rule
+/// alphabet `{b1, b2, b3, b4, var, arg, bt1, bt2, vlam, call}`.
+///
+/// Exact injectivity proof:
+/// 1. `s_0 = (node=0, d=D, lam_depth=0)` has in-degree 0.
+/// 2. Every rule in `{b1, b2, b3, b4, var, arg, bt1, bt2, vlam, call}` is
+///    individually injective on `FastState`, and all pairs of rules have
+///    strictly disjoint images except `(vlam, b2)` when `tape' == FAST_EMPTY`.
+/// 3. Since `lam_depth` strictly increases on `vlam` and never decreases, any
+///    first repeated state must enter via `b2` with `tn.tail == FAST_EMPTY`
+///    landing on the most recent `vlam` target `vlam_landing`.
+///
+/// Bailing out (`return None`) on that single guard plus any non-alphabet rule
+/// guarantees every counted state is strictly distinct with zero hashing or
+/// state-table allocations.
+fn fast_classical_state_cap(term: &Term, state_cap: usize) -> Option<Result<bool, NfError>> {
+    let ct = CompiledTerm::build(term)?;
+    let n_nodes = ct.nodes.len();
+    let mut is_rigid = [false; 64];
+    if n_nodes > is_rigid.len() {
+        return None;
+    }
+    FAST_CARRIER_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.reset();
+        let mut cur = FastState {
+            node: 0,
+            lam_depth: 0,
+            d: 0, // 0 = Vert::D, 1 = Vert::U
+            log: FAST_EMPTY,
+            tape: FAST_EMPTY,
+        };
+        let mut vlam_landing = u16::MAX;
+        let mut visited = 1usize;
+
+        loop {
+            let fn_node = ct.nodes[cur.node as usize];
+            let next = if cur.d == 0 {
+                match fn_node.kind {
+                    FlatKind::App { f, .. } => {
+                        let tape = sc.push_tape(FAST_BULLET, cur.tape);
+                        FastState {
+                            node: f,
+                            lam_depth: cur.lam_depth,
+                            d: 0,
+                            log: cur.log,
+                            tape,
+                        }
+                    }
+                    FlatKind::Lam { b } => {
+                        if cur.tape == FAST_EMPTY {
+                            // `vlam`: emit lambda into zipper, increment rb.depth.
+                            is_rigid[cur.node as usize] = true;
+                            vlam_landing = b;
+                            FastState {
+                                node: b,
+                                lam_depth: cur.lam_depth.checked_add(1)?,
+                                d: 0,
+                                log: cur.log,
+                                tape: FAST_EMPTY,
+                            }
+                        } else {
+                            let tn = sc.tapes[cur.tape as usize];
+                            if tn.head == FAST_BULLET {
+                                // `b2`: bail out on the sole `(vlam, b2)` image overlap.
+                                if cur.lam_depth > 0 && tn.tail == FAST_EMPTY && b == vlam_landing {
+                                    return None;
+                                }
+                                FastState {
+                                    node: b,
+                                    lam_depth: cur.lam_depth,
+                                    d: 0,
+                                    log: cur.log,
+                                    tape: tn.tail,
+                                }
+                            } else if tn.head >= FAST_SENTINEL {
+                                // `Gam` or `Mu` at `Lam`/`Vert::D` is an error rule.
+                                return None;
+                            } else {
+                                // `bt2`: check `binder(lp.occ) == cur.node`
+                                let lp = sc.lps[tn.head as usize];
+                                let FlatKind::Var { binder, .. } = ct.nodes[lp.occ as usize].kind
+                                else {
+                                    return None;
+                                };
+                                if binder != cur.node {
+                                    return None;
+                                }
+                                sc.scratch_lps.clear();
+                                let mut c = lp.log_head;
+                                for _ in 0..lp.slice_len {
+                                    let ln = sc.logs[c as usize];
+                                    sc.scratch_lps.push(ln.lp);
+                                    c = ln.tail;
+                                }
+                                let mut log = cur.log;
+                                for idx in (0..sc.scratch_lps.len()).rev() {
+                                    let item = sc.scratch_lps[idx];
+                                    log = sc.push_log(item, log);
+                                }
+                                FastState {
+                                    node: lp.occ,
+                                    lam_depth: cur.lam_depth,
+                                    d: 1,
+                                    log,
+                                    tape: tn.tail,
+                                }
+                            }
+                        }
+                    }
+                    FlatKind::Var { binder, var_level } => {
+                        if binder == u16::MAX {
+                            return None;
+                        }
+                        if sc.logs[cur.log as usize].len < u32::from(var_level) {
+                            return None;
+                        }
+                        let lp = sc.push_lp(cur.node, cur.log, var_level);
+                        let mut log = cur.log;
+                        for _ in 0..var_level {
+                            log = sc.logs[log as usize].tail;
+                        }
+                        let tape = sc.push_tape(lp, cur.tape);
+                        FastState {
+                            node: binder,
+                            lam_depth: cur.lam_depth,
+                            d: 1,
+                            log,
+                            tape,
+                        }
+                    }
+                    FlatKind::Gate(g) => {
+                        let (gam, mu) = match g {
+                            GateName::H => (FAST_GAM_H, FAST_MU_H),
+                            GateName::T => (FAST_GAM_T, FAST_MU_T),
+                            GateName::C => return None,
+                        };
+                        if cur.tape == FAST_EMPTY || cur.log == FAST_EMPTY {
+                            return None;
+                        }
+                        let tn = sc.tapes[cur.tape as usize];
+                        if tn.head != FAST_BULLET {
+                            return None;
+                        }
+                        // `instance(c)` requires `log[0]` to be an `Lp` (not `Gam`).
+                        if sc.logs[cur.log as usize].lp >= FAST_SENTINEL {
+                            return None;
+                        }
+                        // Deterministic `call`: `[Gam(g), Bullet, Bullet, Mu(g), ..tail]`, `d = U`.
+                        let t1 = sc.push_tape(mu, tn.tail);
+                        let t2 = sc.push_tape(FAST_BULLET, t1);
+                        let t3 = sc.push_tape(FAST_BULLET, t2);
+                        let tape = sc.push_tape(gam, t3);
+                        FastState {
+                            node: cur.node,
+                            lam_depth: cur.lam_depth,
+                            d: 1,
+                            log: cur.log,
+                            tape,
+                        }
+                    }
+                }
+            } else {
+                // `Vert::U`: bail out if at root or at a `vlam`-emitted rigid binder.
+                if cur.node == 0 || (cur.lam_depth > 0 && is_rigid[cur.node as usize]) {
+                    return None;
+                }
+                let parent = fn_node.parent;
+                match fn_node.dir {
+                    Dir::F => {
+                        if cur.tape == FAST_EMPTY {
+                            return None;
+                        }
+                        let tn = sc.tapes[cur.tape as usize];
+                        if tn.head == FAST_BULLET {
+                            // `b3`
+                            FastState {
+                                node: parent,
+                                lam_depth: cur.lam_depth,
+                                d: 1,
+                                log: cur.log,
+                                tape: tn.tail,
+                            }
+                        } else if tn.head == FAST_MU_H || tn.head == FAST_MU_T {
+                            return None;
+                        } else {
+                            // `arg`: moves `Lp` or `Gam(g)` onto `log`, descends into sibling `a`.
+                            let FlatKind::App { a, .. } = ct.nodes[parent as usize].kind else {
+                                return None;
+                            };
+                            let log = sc.push_log(tn.head, cur.log);
+                            FastState {
+                                node: a,
+                                lam_depth: cur.lam_depth,
+                                d: 0,
+                                log,
+                                tape: tn.tail,
+                            }
+                        }
+                    }
+                    Dir::B => {
+                        // `b4`
+                        let tape = sc.push_tape(FAST_BULLET, cur.tape);
+                        FastState {
+                            node: parent,
+                            lam_depth: cur.lam_depth,
+                            d: 1,
+                            log: cur.log,
+                            tape,
+                        }
+                    }
+                    Dir::A => {
+                        if cur.log == FAST_EMPTY {
+                            return None;
+                        }
+                        let ln = sc.logs[cur.log as usize];
+                        if ln.lp >= FAST_SENTINEL {
+                            // `Gam(g)` at `Dir::A, Vert::U` is a quantum boundary arrival.
+                            return None;
+                        }
+                        let FlatKind::App { f, .. } = ct.nodes[parent as usize].kind else {
+                            return None;
+                        };
+                        let tape = sc.push_tape(ln.lp, cur.tape);
+                        FastState {
+                            node: f,
+                            lam_depth: cur.lam_depth,
+                            d: 0,
+                            log: ln.tail,
+                            tape,
+                        }
+                    }
+                }
+            };
+
+            visited += 1;
+            if visited > state_cap {
+                return Some(Err(NfError::StateCap));
+            }
+            cur = next;
+        }
+    })
+}
+
+pub(super) fn nf_carrier_closes(
+    term: &Term,
+    cert: Option<&CertEntries>,
+    tick_depth: u64,
+    state_cap: usize,
+) -> Result<bool, NfError> {
+    if cert.is_none() {
+        if let Some(res) = fast_classical_state_cap(term, state_cap) {
+            return res;
+        }
+    }
+    CARRIER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        // Retain up to 524,288 entries so 300k retries reuse `ctrl`/`ids`/`hashes`
+        // without re-growing or unmapping on every retry.
+        scratch.clear_capped(524_288);
+        let cap_limit = state_cap.saturating_add(2);
+        let CarrierScratch { index, order, .. } = &mut *scratch;
+        index.intern(order, nf_init());
+        let mut at = 0;
+        while at < order.len() {
+            let src = at;
+            at += 1;
+            if let NfState::Done { tick, .. } = &order[src] {
+                if *tick >= tick_depth {
+                    continue;
+                }
+            }
+            let rows = nf_step_checked_inline(MachineKind::Gate1, term, &order[src], cert)?;
+            let single_unit = match &rows {
+                StepRows::One(r) => r.sign > 0 && r.dk == 0 && r.rule != "fire-t1",
+                _ => false,
+            };
+            let mut norm = Amp::ZERO;
+            for row in rows {
+                let NfRow {
+                    sign,
+                    dk,
+                    rule,
+                    state: target,
+                } = row;
+                check_inverse(MachineKind::Gate1, term, &rule, &order[src], &target)?;
+                if order.len() == order.capacity() && order.capacity() < cap_limit {
+                    let next = (order.capacity().max(8).saturating_mul(2)).min(cap_limit);
+                    order.reserve_exact(next - order.len());
+                }
+                index.intern(order, target);
+                if !single_unit {
+                    let coefficient = super::kernel::edge_coefficient(sign, dk, &rule)
+                        .expect("nf_step_checked_inline validated this coefficient");
+                    norm = if norm == Amp::ZERO && coefficient == Amp::ONE {
+                        Amp::ONE
+                    } else {
+                        norm.add(coefficient.norm_sq().ok_or(NfError::Capacity)?)
+                            .ok_or(NfError::Capacity)?
+                    };
+                }
+            }
+            if !single_unit && norm != Amp::ONE {
+                order.clear();
+                return Err(NfError::ColumnNorm);
+            }
+            if order.len() > state_cap {
+                order.clear();
+                return Err(NfError::StateCap);
+            }
+        }
+        order.clear();
+        Ok(true)
+    })
+}
+
 pub fn nf_carrier_and_columns_with(
     machine: MachineKind,
     term: &Term,
@@ -2148,52 +2944,84 @@ pub fn nf_carrier_and_columns_with(
     tick_depth: u64,
     state_cap: usize,
 ) -> Result<NfCarrier, NfError> {
-    // The ordered carrier owns every state; the discovery index holds only
-    // ids and stored hashes.
-    let mut index = CarrierIndex::new();
-    let mut order = Vec::new();
-    index.intern(&mut order, nf_init());
-    let mut columns: Vec<super::wire::Column> = Vec::new();
-    let mut at = 0;
-    while at < order.len() {
-        let src = at;
-        at += 1;
-        if let NfState::Done { tick, .. } = &order[src] {
-            if *tick >= tick_depth {
-                continue;
+    CARRIER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear_capped(state_cap.saturating_mul(2).clamp(2_048, 524_288));
+        let cap_limit = state_cap.saturating_add(2);
+        let CarrierScratch {
+            index,
+            order,
+            flat_rows,
+            col_spans,
+        } = &mut *scratch;
+        index.intern(order, nf_init());
+        let mut at = 0;
+        while at < order.len() {
+            let src = at;
+            at += 1;
+            if let NfState::Done { tick, .. } = &order[src] {
+                if *tick >= tick_depth {
+                    continue;
+                }
             }
-        }
-        let rows = nf_step_checked(machine, term, &order[src], cert)?;
-        let mut col: Vec<super::wire::ColRow> = Vec::with_capacity(rows.len());
-        let mut norm = Amp::ZERO;
-        for row in rows {
-            let coefficient = row_coefficient(&row);
-            let NfRow {
-                rule,
-                state: target,
-                ..
-            } = row;
-            check_inverse(machine, term, &rule, &order[src], &target)?;
-            let id = index.intern(&mut order, target);
-            // A deterministic row's unit coefficient is the common case:
-            // 0 + |1|^2 is 1 exactly, without the ring arithmetic.
-            norm = if norm == Amp::ZERO && coefficient == Amp::ONE {
-                Amp::ONE
-            } else {
-                norm.add(coefficient.norm_sq().ok_or(NfError::Capacity)?)
-                    .ok_or(NfError::Capacity)?
+            let rows = nf_step_checked_inline(machine, term, &order[src], cert)?;
+            let row_count = rows.len() as u32;
+            let mut norm = Amp::ZERO;
+            let single_unit = match &rows {
+                StepRows::One(r) => r.sign > 0 && r.dk == 0 && r.rule != "fire-t1",
+                _ => false,
             };
-            col.push((coefficient, rule, id));
+            for row in rows {
+                let NfRow {
+                    sign,
+                    dk,
+                    rule,
+                    state: target,
+                } = row;
+                check_inverse(machine, term, &rule, &order[src], &target)?;
+                if order.len() == order.capacity() && order.capacity() < cap_limit {
+                    let next = (order.capacity().max(8).saturating_mul(2)).min(cap_limit);
+                    order.reserve_exact(next - order.len());
+                }
+                let id = index.intern(order, target);
+                if !single_unit {
+                    let coefficient = super::kernel::edge_coefficient(sign, dk, &rule)
+                        .expect("nf_step_checked_inline validated this coefficient");
+                    norm = if norm == Amp::ZERO && coefficient == Amp::ONE {
+                        Amp::ONE
+                    } else {
+                        norm.add(coefficient.norm_sq().ok_or(NfError::Capacity)?)
+                            .ok_or(NfError::Capacity)?
+                    };
+                }
+                push_capped(flat_rows, (sign, dk, rule, id as u32), cap_limit * 2);
+            }
+            if !single_unit && norm != Amp::ONE {
+                return Err(NfError::ColumnNorm);
+            }
+            if order.len() > state_cap {
+                return Err(NfError::StateCap);
+            }
+            push_capped(col_spans, (src, row_count), cap_limit);
         }
-        if norm != Amp::ONE {
-            return Err(NfError::ColumnNorm);
+        let mut columns: Vec<super::wire::Column> = Vec::with_capacity(col_spans.len());
+        let mut row_iter = flat_rows.drain(..);
+        for (src, count) in col_spans.drain(..) {
+            let mut col = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let (sign, dk, rule, id) = row_iter.next().expect("span matches flat_rows");
+                let coeff = super::kernel::edge_coefficient(sign, dk, &rule)
+                    .expect("nf_step_checked computed this coefficient");
+                col.push((coeff, rule, id as usize));
+            }
+            columns.push((src, col));
         }
-        if order.len() > state_cap {
-            return Err(NfError::StateCap);
-        }
-        columns.push((src, col));
-    }
-    Ok(NfCarrier { order, columns })
+        let out_order = std::mem::take(order);
+        Ok(NfCarrier {
+            order: out_order,
+            columns,
+        })
+    })
 }
 
 /// Recompute the exact predecessor of a compressing edge and require
@@ -2250,6 +3078,7 @@ pub fn nf_gram_with(
     let mut order = Vec::new();
     index.intern(&mut order, nf_init());
     let mut gram = GramAccumulator::default();
+    let mut column: Vec<(usize, Amp)> = Vec::new();
     let mut at = 0;
     while at < order.len() {
         let src = at;
@@ -2260,19 +3089,24 @@ pub fn nf_gram_with(
             }
         }
         let rows = nf_step_checked(machine, term, &order[src], cert)?;
-        let mut column: Vec<(usize, Amp)> = Vec::new();
-        let mut col_index: HashMap<usize, usize> = HashMap::default();
-        for row in rows {
+        if rows.len() == 1 {
+            let row = rows.into_iter().next().expect("len 1");
             let coefficient = row_coefficient(&row);
             let id = index.intern(&mut order, row.state);
-            if let Some(&k) = col_index.get(&id) {
-                column[k].1 = column[k].1.add(coefficient).ok_or(NfError::Capacity)?;
-            } else {
-                col_index.insert(id, column.len());
-                column.push((id, coefficient));
+            gram.push_single(src, id, coefficient)?;
+        } else {
+            column.clear();
+            for row in rows {
+                let coefficient = row_coefficient(&row);
+                let id = index.intern(&mut order, row.state);
+                if let Some(slot) = column.iter_mut().find(|(t, _)| *t == id) {
+                    slot.1 = slot.1.add(coefficient).ok_or(NfError::Capacity)?;
+                } else {
+                    column.push((id, coefficient));
+                }
             }
+            gram.push_column(src, &column)?;
         }
-        gram.push_column(src, column)?;
         if order.len() > state_cap {
             return Err(NfError::StateCap);
         }

@@ -149,25 +149,62 @@ impl std::str::FromStr for Prim {
 /// Methods are pub(crate): `qvm` (the fast path) reuses this exact effect
 /// implementation, so both engines share one definition of H/T/CNOT/project
 /// and stores compare bit-identically in the lockstep tests.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Static single-amplitude slice for an untouched 0-qubit store, so
+/// [`Store::new`] allocates zero heap memory for pure programs.
+static ONE_AMP: [Dw; 1] = [Dw::ONE];
+
+/// Sentinel epoch value for a retired (measured) qubit in `Store::epochs`.
+const RETIRED_EPOCH: u32 = u32::MAX;
+
+#[derive(Clone, Debug)]
 pub struct Store {
-    /// Unnormalized amplitudes, length 2^live.
+    /// Unnormalized amplitudes, length 2^live — or empty as a zero-allocation
+    /// sentinel for the initial untouched 0-qubit `[Dw::ONE]` store.
     amps: Vec<Dw>,
-    /// Per qubit id: Some(epoch) while usable, None once retired (measured).
-    epochs: Vec<Option<u32>>,
+    /// Per qubit id: current epoch while usable, `RETIRED_EPOCH` once measured.
+    epochs: Vec<u32>,
     /// Live qubit ids in allocation-rank order; position = tensor bit.
     live: Vec<u32>,
+    /// True while the state is guaranteed to be a single k=0 unit-norm basis
+    /// amplitude (true initially and preserved by alloc/T/S/X/Z/CNOT; cleared
+    /// by H and measure_project so `mass()` stays exact at i128/K_CAP edges).
+    unit_mass: bool,
 }
 
+impl PartialEq for Store {
+    fn eq(&self, other: &Self) -> bool {
+        self.amps() == other.amps() && self.epochs == other.epochs && self.live == other.live
+    }
+}
+
+impl Eq for Store {}
+
 impl Store {
+    #[inline]
     fn new() -> Store {
         Store {
-            amps: vec![Dw::ONE],
+            amps: Vec::new(),
             epochs: Vec::new(),
             live: Vec::new(),
+            unit_mass: true,
         }
     }
 
+    /// Reset this store to the initial empty 0-qubit state while keeping
+    /// modest buffer capacities for reuse across non-Halt leaves.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        if self.amps.capacity() > 64 {
+            self.amps = Vec::new();
+        } else {
+            self.amps.clear();
+        }
+        self.epochs.clear();
+        self.live.clear();
+        self.unit_mass = true;
+    }
+
+    #[inline]
     pub fn live_count(&self) -> usize {
         self.live.len()
     }
@@ -179,22 +216,37 @@ impl Store {
     /// structurally and these are the values the frozen census was
     /// generated from, so a caller that wants canonical form reduces its
     /// own copy rather than expecting one here.
+    #[inline]
     pub fn amps(&self) -> &[Dw] {
-        &self.amps
+        if self.amps.is_empty() {
+            &ONE_AMP
+        } else {
+            &self.amps
+        }
     }
 
     /// Live qubit ids in allocation-rank order: position i is the qubit
     /// occupying tensor bit i of [`Store::amps`]. Without this the
     /// amplitude vector is uninterpretable.
+    #[inline]
     pub fn live(&self) -> &[u32] {
         &self.live
     }
 
     /// ‖v‖² — the branch's exact mass. None on coefficient overflow.
+    #[inline]
     pub fn mass(&self) -> Option<Dw> {
+        if self.unit_mass || self.amps.is_empty() {
+            return Some(Dw::ONE);
+        }
+        if self.amps.len() == 1 && self.amps[0] == Dw::ONE {
+            return Some(Dw::ONE);
+        }
         let mut m = Dw::ZERO;
         for a in &self.amps {
-            m = m.add(a.norm_sq()?)?;
+            if !a.is_zero() {
+                m = m.add(a.norm_sq()?)?;
+            }
         }
         Some(m.reduce())
     }
@@ -208,49 +260,61 @@ impl Store {
             return Err(Capacity::Qubits);
         }
         let q = self.epochs.len() as u32;
-        self.epochs.push(Some(0));
+        self.epochs.push(0);
         self.live.push(q);
         // Append |0⟩ as the new highest tensor bit: old amplitudes keep
         // their indices, the bit-set half is zero.
-        let old = self.amps.len();
-        self.amps.resize(old * 2, Dw::ZERO);
+        if self.amps.is_empty() {
+            self.amps.reserve_exact(2);
+            self.amps.push(Dw::ONE);
+            self.amps.push(Dw::ZERO);
+        } else {
+            let old = self.amps.len();
+            self.amps.resize(old * 2, Dw::ZERO);
+        }
         Ok(q)
     }
 
     /// Check-and-bump an epoch (atomic consumption). Err = stale or retired.
     pub(crate) fn consume(&mut self, q: u32, e: u32) -> Result<(), ErrKind> {
         match self.epochs.get_mut(q as usize) {
-            Some(Some(cur)) if *cur == e => {
+            Some(cur) if *cur == RETIRED_EPOCH => Err(ErrKind::Retired),
+            Some(cur) if *cur == e => {
                 *cur += 1;
                 Ok(())
             }
-            Some(Some(_)) => Err(ErrKind::StaleEpoch),
-            Some(None) => Err(ErrKind::Retired),
+            Some(_) => Err(ErrKind::StaleEpoch),
             None => unreachable!("handle to unknown qubit"),
         }
     }
 
     pub(crate) fn peek(&self, q: u32, e: u32) -> Result<(), ErrKind> {
         match self.epochs.get(q as usize) {
-            Some(Some(cur)) if *cur == e => Ok(()),
-            Some(Some(_)) => Err(ErrKind::StaleEpoch),
-            Some(None) => Err(ErrKind::Retired),
+            Some(&RETIRED_EPOCH) => Err(ErrKind::Retired),
+            Some(&cur) if cur == e => Ok(()),
+            Some(_) => Err(ErrKind::StaleEpoch),
             None => unreachable!("handle to unknown qubit"),
         }
     }
 
     pub(crate) fn apply_h(&mut self, q: u32) -> Result<(), Capacity> {
+        self.unit_mass = false;
         let p = self.pos_of(q).expect("H on non-live qubit");
         let bit = 1usize << p;
-        for i in 0..self.amps.len() {
-            if i & bit == 0 {
+        let stride = bit << 1;
+        let len = self.amps.len();
+        let mut base = 0;
+        while base < len {
+            for i in base..(base + bit) {
                 let (v0, v1) = (self.amps[i], self.amps[i | bit]);
-                // One denominator alignment for both halves of the
-                // butterfly, instead of one per `add`/`sub`.
+                if v0.is_zero() && v1.is_zero() {
+                    continue;
+                }
                 let (s, dnew) = v0.add_sub(v1).ok_or(Capacity::Amplitude)?;
                 self.amps[i] = s.div_sqrt2().ok_or(Capacity::Amplitude)?.reduce();
                 self.amps[i | bit] = dnew.div_sqrt2().ok_or(Capacity::Amplitude)?.reduce();
             }
+            base += stride;
         }
         Ok(())
     }
@@ -258,13 +322,16 @@ impl Store {
     pub(crate) fn apply_t(&mut self, q: u32) -> Result<(), Capacity> {
         let p = self.pos_of(q).expect("T on non-live qubit");
         let bit = 1usize << p;
-        for i in 0..self.amps.len() {
-            if i & bit != 0 {
-                // T = diag(1, ω): the ×ω coefficient rotation, which is
-                // `mul(Dw::OMEGA)` with the sixteen products it knows are
-                // 0 or 1 folded away.
-                self.amps[i] = self.amps[i].mul_omega().ok_or(Capacity::Amplitude)?;
+        let stride = bit << 1;
+        let len = self.amps.len();
+        let mut base = bit;
+        while base < len {
+            for amp in &mut self.amps[base..(base + bit)] {
+                if !amp.is_zero() {
+                    *amp = amp.mul_omega().ok_or(Capacity::Amplitude)?;
+                }
             }
+            base += stride;
         }
         Ok(())
     }
@@ -272,24 +339,31 @@ impl Store {
     pub(crate) fn apply_s(&mut self, q: u32) -> Result<(), Capacity> {
         let p = self.pos_of(q).expect("S on non-live qubit");
         let bit = 1usize << p;
-        for i in 0..self.amps.len() {
-            if i & bit != 0 {
-                // S = diag(1, i); i = ω² exactly, so this is the ×ω
-                // rotation applied twice.
-                self.amps[i] = self.amps[i].mul_i().ok_or(Capacity::Amplitude)?;
+        let stride = bit << 1;
+        let len = self.amps.len();
+        let mut base = bit;
+        while base < len {
+            for amp in &mut self.amps[base..(base + bit)] {
+                if !amp.is_zero() {
+                    *amp = amp.mul_i().ok_or(Capacity::Amplitude)?;
+                }
             }
+            base += stride;
         }
         Ok(())
     }
 
     pub(crate) fn apply_x(&mut self, q: u32) -> Result<(), Capacity> {
-        // Pure permutation: infallible, kept Result-shaped for uniformity.
         let p = self.pos_of(q).expect("X on non-live qubit");
         let bit = 1usize << p;
-        for i in 0..self.amps.len() {
-            if i & bit == 0 {
+        let stride = bit << 1;
+        let len = self.amps.len();
+        let mut base = 0;
+        while base < len {
+            for i in base..(base + bit) {
                 self.amps.swap(i, i | bit);
             }
+            base += stride;
         }
         Ok(())
     }
@@ -297,10 +371,16 @@ impl Store {
     pub(crate) fn apply_z(&mut self, q: u32) -> Result<(), Capacity> {
         let p = self.pos_of(q).expect("Z on non-live qubit");
         let bit = 1usize << p;
-        for i in 0..self.amps.len() {
-            if i & bit != 0 {
-                self.amps[i] = self.amps[i].neg().ok_or(Capacity::Amplitude)?;
+        let stride = bit << 1;
+        let len = self.amps.len();
+        let mut base = bit;
+        while base < len {
+            for amp in &mut self.amps[base..(base + bit)] {
+                if !amp.is_zero() {
+                    *amp = amp.neg().ok_or(Capacity::Amplitude)?;
+                }
             }
+            base += stride;
         }
         Ok(())
     }
@@ -329,22 +409,35 @@ impl Store {
         }
     }
 
-    /// Project qubit q onto |outcome⟩, remove its tensor factor, retire it.
-    /// The surviving vector stays unnormalized — its norm² is the branch mass.
-    pub(crate) fn measure_project(&mut self, q: u32, outcome_one: bool) {
+    /// Fused measurement fork: projects `self` onto `|0⟩` in place and returns
+    /// the `|1⟩`-projected sibling store with a single amplitude allocation.
+    pub(crate) fn split_measure(&mut self, q: u32) -> Store {
+        self.unit_mass = false;
         let p = self.pos_of(q).expect("measure on non-live qubit");
         let bit = 1usize << p;
-        let mut kept = Vec::with_capacity(self.amps.len() / 2);
-        kept.extend(
-            self.amps
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| (i & bit != 0) == outcome_one)
-                .map(|(_, &a)| a),
-        );
-        self.amps = kept;
-        self.epochs[q as usize] = None;
+        let half = self.amps.len() / 2;
+        let mut amps1 = Vec::with_capacity(half);
+        let mut write0 = 0usize;
+        let stride = bit << 1;
+        let len = self.amps.len();
+        let mut base = 0;
+        while base < len {
+            for i in base..(base + bit) {
+                self.amps[write0] = self.amps[i];
+                write0 += 1;
+            }
+            amps1.extend_from_slice(&self.amps[(base + bit)..(base + stride)]);
+            base += stride;
+        }
+        self.amps.truncate(half);
+        self.epochs[q as usize] = RETIRED_EPOCH;
         self.live.remove(p);
+        Store {
+            amps: amps1,
+            epochs: self.epochs.clone(),
+            live: self.live.clone(),
+            unit_mass: false,
+        }
     }
 }
 

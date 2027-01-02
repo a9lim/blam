@@ -498,8 +498,18 @@ pub fn kd_key_repr(k: &KdKey) -> String {
 /// only — never re-sorts, so Python's stable-sort behavior on equal
 /// keys is respected by construction.)
 pub fn rs_is_canonical(rs: &[Frame]) -> bool {
-    rs.windows(2)
-        .all(|w| frame_repr(&w[0]).as_bytes() <= frame_repr(&w[1]).as_bytes())
+    if rs.len() < 2 {
+        return true;
+    }
+    let mut prev = frame_repr(&rs[0]);
+    for f in &rs[1..] {
+        let next = frame_repr(f);
+        if prev.as_bytes() > next.as_bytes() {
+            return false;
+        }
+        prev = next;
+    }
+    true
 }
 
 /// Are a KD bundle's keys in canonical order?

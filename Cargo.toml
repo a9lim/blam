@@ -1,6 +1,6 @@
 [package]
 name = "blam"
-version = "3.0.3"
+version = "3.1.0"
 edition = "2021"
 description = "Binary lambda calculus engine for algorithmic information theory: John Tromp's blc and uni, exhaustive term censuses, busy-beaver frontiers, exact Solomonoff/Kolmogorov measurements"
 license = "AGPL-3.0-or-later"
@@ -16,7 +16,7 @@ include = ["/src", "/examples", "/Cargo.toml", "/README.md", "/LICENSE"]
 [features]
 default = ["cli"]
 # The `blam` driver binary. Owns the rayon dependency; the library
-# engine itself needs only im-rc.
+# engine itself has zero external dependencies.
 cli = ["dep:rayon"]
 # Research instruments (`lab::*`), the untrusted certificate discovery
 # surface (`classical::certificate::search`), and the `blam` subcommands
@@ -28,7 +28,6 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-im-rc = "15"
 rayon = { version = "1", optional = true }
 
 [dev-dependencies]
@@ -36,6 +35,7 @@ rayon = "1"
 
 [profile.release]
 debug = true
+lto = "thin"
 
 [[bin]]
 name = "blam"

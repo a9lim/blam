@@ -112,14 +112,16 @@ pub fn hash_one<T: Hash + ?Sized>(value: &T) -> u64 {
 /// asks the caller for full equality only on a stored-hash hit, so a
 /// duplicate costs one hash and no allocation.
 ///
-/// A table slot packs the id with the top half of its hash, so a probe
-/// touches the stored-hash array only on a tag match; the table stays at
-/// most half full.
+/// A table splits into a compact 1-byte control tag array (`ctrl: Vec<u8>`,
+/// 512 KiB at 524k slots — fits in L3/SLC across all workers!) and a parallel
+/// `ids: Vec<u32>` array touched only on the ~1/255 tag matches.
 #[derive(Debug)]
 pub struct HashIndex {
     hashes: Vec<u64>,
-    /// `0` is empty; otherwise `(hash >> 32) << 32 | (id + 1)`.
-    table: Vec<u64>,
+    /// `0` is empty; `1..=255` is the nonzero top-byte tag of `hash`.
+    ctrl: Vec<u8>,
+    /// Interned id at each occupied slot (valid iff `ctrl[slot] != 0`).
+    ids: Vec<u32>,
 }
 
 impl Default for HashIndex {
@@ -129,24 +131,42 @@ impl Default for HashIndex {
 }
 
 impl HashIndex {
-    const TAG: u64 = !0u64 << 32;
-
     pub fn new() -> Self {
         Self {
             hashes: Vec::new(),
-            table: vec![0; 8],
+            ctrl: vec![0; 8],
+            ids: vec![0; 8],
+        }
+    }
+
+    #[inline(always)]
+    fn tag(hash: u64) -> u8 {
+        let t = (hash >> 56) as u8;
+        if t == 0 {
+            1
+        } else {
+            t
+        }
+    }
+
+    /// Cap retained capacity after an oversized carrier (e.g. a 300k retry)
+    /// while preserving reusable pages up to `max_entries`. Note that a
+    /// 300k-state carrier grows `hashes` via doubling to 524,288, so callers
+    /// expecting 300k reuse pass `max_entries >= 524_288`.
+    pub fn reset_capped(&mut self, max_entries: usize) {
+        self.hashes.clear();
+        if self.hashes.capacity() > max_entries {
+            self.hashes = Vec::new();
+            self.ctrl = vec![0; 8];
+            self.ids = vec![0; 8];
+        } else {
+            self.ctrl.fill(0);
         }
     }
 
     /// The number of interned ids.
     pub fn len(&self) -> usize {
         self.hashes.len()
-    }
-
-    #[inline]
-    fn slot_entry(hash: u64, id: usize) -> u64 {
-        let id = u32::try_from(id + 1).expect("HashIndex ids fit in 32 bits");
-        (hash & Self::TAG) | u64::from(id)
     }
 
     /// `Ok(id)` of the interned key with this `hash` for which `is_match`
@@ -158,15 +178,16 @@ impl HashIndex {
         hash: u64,
         mut is_match: impl FnMut(usize) -> bool,
     ) -> Result<usize, usize> {
-        let mask = self.table.len() - 1;
+        let tag = Self::tag(hash);
+        let mask = self.ctrl.len() - 1;
         let mut slot = hash as usize & mask;
         loop {
-            let entry = self.table[slot];
-            if entry == 0 {
+            let c = self.ctrl[slot];
+            if c == 0 {
                 break;
             }
-            if entry & Self::TAG == hash & Self::TAG {
-                let id = (entry & !Self::TAG) as usize - 1;
+            if c == tag {
+                let id = self.ids[slot] as usize;
                 if self.hashes[id] == hash && is_match(id) {
                     return Ok(id);
                 }
@@ -174,25 +195,33 @@ impl HashIndex {
             slot = (slot + 1) & mask;
         }
         let id = self.hashes.len();
-        self.table[slot] = Self::slot_entry(hash, id);
+        let id32 = u32::try_from(id).expect("HashIndex ids fit in 32 bits");
+        self.ctrl[slot] = tag;
+        self.ids[slot] = id32;
         self.hashes.push(hash);
-        if self.hashes.len() * 2 > self.table.len() {
+        // 2/3 load factor keeps 524,288 slots valid up to 349,525 entries,
+        // avoiding a 524k -> 1M rehash right before CANONICAL_STATE_CAP = 300k.
+        if self.hashes.len() * 3 > self.ctrl.len() * 2 {
             self.grow();
         }
         Err(id)
     }
 
     fn grow(&mut self) {
-        let mut table = vec![0u64; self.table.len() * 2];
-        let mask = table.len() - 1;
+        let new_len = self.ctrl.len() * 2;
+        let mut ctrl = vec![0u8; new_len];
+        let mut ids = vec![0u32; new_len];
+        let mask = new_len - 1;
         for (id, &hash) in self.hashes.iter().enumerate() {
             let mut slot = hash as usize & mask;
-            while table[slot] != 0 {
+            while ctrl[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            table[slot] = Self::slot_entry(hash, id);
+            ctrl[slot] = Self::tag(hash);
+            ids[slot] = id as u32;
         }
-        self.table = table;
+        self.ctrl = ctrl;
+        self.ids = ids;
     }
 }
 

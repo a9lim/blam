@@ -23,11 +23,41 @@
 use crate::args::{self, Args, R};
 use blam::blc::enumerate::{interleave_tasks, run_task, split_tasks};
 use blam::blc::wire::enc_to_string;
+use blam::classical::escalation::mix;
 use blam::classical::ladder::{self, LadderCfg, Telemetry, Verdict};
 use blam::classical::machine::{Machine, Pool, Sink};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
+
+/// Fast deterministic hasher for `(u64, u8)` and `u64` output keys;
+/// iteration order is never observed (every table is sorted with a total
+/// tie-breaker before printing).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        mix(self.0)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(7) ^ b as u64;
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = self.0.rotate_left(7) ^ n;
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.0 = self.0.rotate_left(7) ^ n as u64;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
 
 /// One unit = 2^-64. A size-n program contributes 2^(64-n) units.
 fn mass_of(n: u8) -> u128 {
@@ -47,12 +77,45 @@ fn ceil_lg(t: u64) -> u8 {
     (64 - (t.max(1) - 1).leading_zeros()) as u8
 }
 
+const INV_LIMIT: usize = 512;
+
+/// Precomputed `floor(2^127 / t)` for `t in 1..=512`. Since `2^(128 - n) =
+/// 2^127 >> (n - 1)` for `n >= 1`, `floor(2^(128 - n) / t) == INV_TABLE[t] >> (n - 1)`
+/// is exact for every `n in 1..=63`, eliminating >99% of software 128-bit
+/// divisions (`__udivti3`) in `speed_contrib`.
+const INV_TABLE: [u128; INV_LIMIT + 1] = {
+    let mut table = [0u128; INV_LIMIT + 1];
+    let mut t = 1usize;
+    while t <= INV_LIMIT {
+        table[t] = (1u128 << 127) / (t as u128);
+        t += 1;
+    }
+    table
+};
+
 /// Directed-rounded speed contribution of a size-n program at time t:
 /// (floor, ceil) of 2^(128-n)/max(t,1) in 2^-128 units.
+#[inline]
 fn speed_contrib(n: u8, t: u64) -> (u128, u128) {
-    let num = speed_units(n);
-    let t = t.max(1) as u128;
-    (num / t, num.div_ceil(t))
+    let t = t.max(1);
+    if t.is_power_of_two() {
+        let q = speed_units(n) >> t.trailing_zeros();
+        (q, q)
+    } else if t <= INV_LIMIT as u64 {
+        let q = INV_TABLE[t as usize] >> (n as u32 - 1);
+        (q, q + 1)
+    } else {
+        // `num` is a power of 2 >= 2^65 and `t` is not a power of 2, so `t`
+        // never divides `num` — ceil is unconditionally floor + 1.
+        let q = speed_units(n) / (t as u128);
+        (q, q + 1)
+    }
+}
+
+#[inline(always)]
+fn has_0100(enc: u64, len: u8) -> bool {
+    let valid = (1u64 << (len - 3)) - 1;
+    ((!enc >> 3) & (enc >> 2) & (!enc >> 1) & !enc & valid) != 0
 }
 
 /// Format a 2^-128-unit speed mass as a decimal probability.
@@ -123,11 +186,17 @@ struct Gauge {
 
 impl Gauge {
     /// A halter with known time t: directed contribution plus spectrum.
-    fn halt(&mut self, n: u8, t: u64) {
-        let (lo, hi) = speed_contrib(n, t);
+    #[inline]
+    fn halt_with(&mut self, n: u8, t: u64, lo: u128, hi: u128) {
         self.halt_lo += lo;
         self.halt_hi += hi;
         self.spec.bump(n, t);
+    }
+
+    #[inline]
+    fn halt(&mut self, n: u8, t: u64) {
+        let (lo, hi) = speed_contrib(n, t);
+        self.halt_with(n, t, lo, hi);
     }
 
     /// A redex-free program: t = 0, full mass, the nf column.
@@ -196,7 +265,7 @@ fn deep_key(r: &DeepRow) -> (std::cmp::Reverse<u64>, u8, u64) {
 
 /// Streams normal-form bits into a u64-packed key; falls back to
 /// size-only counting past 63 bits.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct KeySink {
     enc: u64,
     len: u64,
@@ -215,15 +284,67 @@ impl KeySink {
 }
 
 impl Sink for KeySink {
+    const SUPPORTS_NORM_MEMO: bool = true;
+
+    #[inline]
+    fn memo_snap(&self) -> Option<u64> {
+        if self.overflow {
+            Some(self.len)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn memo_apply(&mut self, delta: u64) {
+        self.len += delta;
+    }
+
+    #[inline]
     fn zero(&mut self) {
         self.push(false);
     }
+    #[inline]
     fn one(&mut self) {
         self.push(true);
+    }
+    #[inline]
+    fn lam(&mut self) {
+        if !self.overflow && self.len + 2 <= 63 {
+            self.enc <<= 2;
+        } else {
+            self.overflow = true;
+        }
+        self.len += 2;
+    }
+    #[inline]
+    fn app(&mut self) {
+        if !self.overflow && self.len + 2 <= 63 {
+            self.enc = (self.enc << 2) | 1;
+        } else {
+            self.overflow = true;
+        }
+        self.len += 2;
+    }
+    #[inline]
+    fn apps(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let need = (n as u64) * 2;
+        if !self.overflow && self.len + need <= 63 {
+            let shift = need as u32;
+            let pat = 0x5555_5555_5555_5555u64 >> (64 - shift);
+            self.enc = (self.enc << shift) | pat;
+        } else {
+            self.overflow = true;
+        }
+        self.len += need;
     }
     /// O(1) equivalent of the default (n ones, then a zero). The default
     /// is O(n) with n bounded only by the machine's transition cap —
     /// profiled at 99.9% of the n=40 tail before this override existed.
+    #[inline]
     fn var(&mut self, n: u32) {
         let need = n as u64 + 1;
         if !self.overflow && self.len + need <= 63 {
@@ -329,13 +450,15 @@ struct Acc {
     diverge_mass: u128,
     unknown_mass: u128,
     nontrivial: u64,
-    table: HashMap<(u64, u8), Entry>,
-    big: HashMap<u64, (u128, u64)>, // nf size -> (mass, count) past 63 bits
+    table: FastMap<(u64, u8), Entry>,
+    big: FastMap<u64, (u128, u64)>, // nf size -> (mass, count) past 63 bits
     beta: Gauge,
     trans: Gauge,
     honest: Gauge,
     open_rows: Vec<OpenRow>,
     deep: Vec<DeepRow>,
+    /// Minimum `t` currently retained in `deep` once `deep.len() >= DEEP_CAP`.
+    min_deep_t: u64,
 }
 
 impl Acc {
@@ -349,12 +472,15 @@ impl Acc {
         self.diverge_mass += o.diverge_mass;
         self.unknown_mass += o.unknown_mass;
         self.nontrivial += o.nontrivial;
-        for (k, e) in o.table {
-            self.table
-                .entry(k)
-                .and_modify(|m| m.absorb(&e))
-                .or_insert(e);
+        let (mut big_table, small_table) = if self.table.len() >= o.table.len() {
+            (self.table, o.table)
+        } else {
+            (o.table, self.table)
+        };
+        for (k, e) in small_table {
+            big_table.entry(k).and_modify(|m| m.absorb(&e)).or_insert(e);
         }
+        self.table = big_table;
         for (sz, (mass, count)) in o.big {
             let b = self.big.entry(sz).or_insert((0, 0));
             b.0 += mass;
@@ -376,6 +502,9 @@ impl Acc {
         if self.deep.len() > DEEP_CAP {
             self.deep.sort_unstable_by_key(deep_key);
             self.deep.truncate(DEEP_CAP);
+        }
+        if self.deep.len() >= DEEP_CAP {
+            self.min_deep_t = self.deep.iter().map(|r| r.t).min().unwrap_or(0);
         }
     }
 
@@ -405,21 +534,23 @@ impl Acc {
         let x_bits = sink.len;
         let entry = match steps {
             Some(t) => {
-                self.beta.halt(len, t);
+                let (slo, shi) = speed_contrib(len, t);
+                self.beta.halt_with(len, t, slo, shi);
                 self.trans.halt(len, tel.last_trans);
                 let th = t.saturating_add(x_bits);
-                self.honest.halt(len, th);
-                self.deep.push(DeepRow {
-                    t,
-                    enc,
-                    len,
-                    x_bits,
-                });
-                if self.deep.len() > DEEP_CAP * 8 {
-                    self.trim_deep();
-                }
-                let (slo, shi) = speed_contrib(len, t);
                 let (hlo, hhi) = speed_contrib(len, th);
+                self.honest.halt_with(len, th, hlo, hhi);
+                if self.deep.len() < DEEP_CAP || t >= self.min_deep_t {
+                    self.deep.push(DeepRow {
+                        t,
+                        enc,
+                        len,
+                        x_bits,
+                    });
+                    if self.deep.len() > DEEP_CAP * 8 {
+                        self.trim_deep();
+                    }
+                }
                 Entry {
                     mass: mass_of(len),
                     count: 1,
@@ -612,86 +743,125 @@ pub fn run(argv: &[String]) -> R<()> {
     args::build_pool(threads)?;
 
     let t0 = Instant::now();
-    let mut acc = Acc::default();
+    // Pool all sizes `min_n..=max_n` into a single Phase A and a single
+    // Phase B: solomonoff has no cross-size dependencies, so pooling removes
+    // 30+ inter-size barriers, overlaps slow rescues across sizes, and builds
+    // only one `Acc` / `FastMap` per worker thread instead of per size.
+    let nthreads = rayon::current_num_threads();
+    let mut all_tasks = Vec::new();
     for n in min_n..=max_n {
-        let tn = Instant::now();
-        let tasks = interleave_tasks(split_tasks(n, rayon::current_num_threads() * 64));
-        // Two-phase, as in the census: phase A fuses generation with the
-        // ladder's cheap half; the ~0.3% survivors (which carry ~98% of
-        // the CPU: rung 2, the engine, the rescue) go through an atomic
-        // single-term queue in phase B.
-        let record =
-            |acc: &mut Acc, enc: u64, len: u8, o: &ladder::LadderOutcome, sink: &KeySink| match o
-                .verdict
-            {
-                Verdict::Halt { steps, .. } => acc.record_halt(enc, len, sink, steps, &o.tel),
-                Verdict::Diverge => {
-                    acc.diverge += 1;
-                    acc.diverge_mass += mass_of(len);
-                }
-                Verdict::Unknown(_) => acc.record_unknown(enc, len, &o.tel),
-            };
-        let (a, survivors) = tasks
-            .par_iter()
-            .map_init(
-                || (Pool::new(), Machine::new()),
-                |(pool, vm), task| {
-                    let mut acc = Acc::default();
-                    let mut surv: Vec<(u64, u8)> = Vec::new();
-                    let mut sink = KeySink::default();
-                    run_task(task, &mut |enc, len| {
-                        acc.total += 1;
-                        pool.clear();
-                        let root = pool.decode_u64(enc, len).expect("valid term");
-                        match ladder::adjudicate_fast(&cfg, pool, vm, root, &mut sink) {
-                            ladder::FastOutcome::Done(o) => record(&mut acc, enc, len, &o, &sink),
-                            ladder::FastOutcome::Survivor => surv.push((enc, len)),
-                        }
-                    });
-                    (acc, surv)
-                },
-            )
-            .reduce(
-                || (Acc::default(), Vec::new()),
-                |(a, mut s), (b, t)| {
-                    s.extend(t);
-                    (a.merge(b), s)
-                },
-            );
-        let b = {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let workers = rayon::current_num_threads().min(survivors.len());
-            (0..workers)
-                .into_par_iter()
-                .map(|_| {
-                    let mut pool = Pool::new();
-                    let mut vm = Machine::new();
-                    let mut sink = KeySink::default();
-                    let mut acc = Acc::default();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&(enc, len)) = survivors.get(i) else {
-                            break;
-                        };
-                        pool.clear();
-                        let root = pool.decode_u64(enc, len).expect("valid term");
-                        let o = ladder::adjudicate_slow(&cfg, &pool, &mut vm, root, &mut sink);
-                        record(&mut acc, enc, len, &o, &sink);
-                    }
-                    acc
-                })
-                .reduce(Acc::default, Acc::merge)
-        };
-        let a = a.merge(b);
-        acc = acc.merge(a);
-        eprintln!(
-            "n={n}: cumulative {} terms, {} distinct nontrivial nfs ({:.1}s, {:.1}s total)",
-            acc.total,
-            acc.table.len(),
-            tn.elapsed().as_secs_f64(),
-            t0.elapsed().as_secs_f64()
-        );
+        all_tasks.extend(interleave_tasks(split_tasks(n, nthreads * 32)));
     }
+    let record =
+        |acc: &mut Acc, enc: u64, len: u8, o: &ladder::LadderOutcome, sink: &KeySink| match o
+            .verdict
+        {
+            Verdict::Halt { steps, .. } => acc.record_halt(enc, len, sink, steps, &o.tel),
+            Verdict::Diverge => {
+                acc.diverge += 1;
+                acc.diverge_mass += mass_of(len);
+            }
+            Verdict::Unknown(_) => acc.record_unknown(enc, len, &o.tel),
+        };
+    let (a, survivors) = all_tasks
+        .par_iter()
+        .fold(
+            || (Pool::new(), Machine::new(), Acc::default(), Vec::new()),
+            |(mut pool, mut vm, mut acc, mut surv), task| {
+                let mut sink = KeySink::default();
+                run_task(task, &mut |enc, len| {
+                    acc.total += 1;
+                    if cfg.prescan && !has_0100(enc, len) {
+                        acc.halt += 1;
+                        acc.halt_mass += mass_of(len);
+                        acc.beta.halt_nf(len);
+                        acc.trans.halt_nf(len);
+                        let (hlo, hhi) = speed_contrib(len, len as u64);
+                        acc.honest.halt_lo += hlo;
+                        acc.honest.halt_hi += hhi;
+                        acc.honest.spec.bump(len, len as u64);
+                        return;
+                    }
+                    pool.clear();
+                    let root = pool.decode_u64(enc, len).expect("valid term");
+                    match ladder::adjudicate_fast(&cfg, &pool, &mut vm, root, &mut sink) {
+                        ladder::FastOutcome::Done(o) => record(&mut acc, enc, len, &o, &sink),
+                        ladder::FastOutcome::Survivor => surv.push((enc, len)),
+                    }
+                });
+                (pool, vm, acc, surv)
+            },
+        )
+        .map(|(_, _, acc, surv)| (acc, surv))
+        .reduce(
+            || (Acc::default(), Vec::new()),
+            |(a, mut s), (b, t)| {
+                s.extend(t);
+                (a.merge(b), s)
+            },
+        );
+    let mut acc = if survivors.is_empty() {
+        a
+    } else {
+        let rescue_keep = 12usize << 20;
+        let merged = std::sync::Mutex::new(a);
+        thread_local! {
+            static SOL_VM: std::cell::RefCell<Option<(Pool, Machine)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        rayon::scope(|s| {
+            let merged_ref = &merged;
+            survivors.par_chunks(16).for_each(|chunk| {
+                let mut done = Vec::with_capacity(16);
+                let mut sink = KeySink::default();
+                SOL_VM.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let (pool, vm) =
+                        slot.get_or_insert_with(|| (Pool::new(), Machine::with_keep(rescue_keep)));
+                    vm.set_keep(rescue_keep);
+                    for &(enc, len) in chunk {
+                        pool.clear();
+                        let root = pool.decode_u64(enc, len).expect("valid term");
+                        match ladder::adjudicate_pre_rescue(&cfg, pool, vm, root, &mut sink) {
+                            ladder::PreRescue::Done(o) => done.push((enc, len, o, sink)),
+                            ladder::PreRescue::NeedsRescue(job) => {
+                                s.spawn(move |_| {
+                                    let mut rsink = KeySink::default();
+                                    let o = SOL_VM.with(|rcell| {
+                                        let mut rslot = rcell.borrow_mut();
+                                        let (rpool, rvm) = rslot.get_or_insert_with(|| {
+                                            (Pool::new(), Machine::with_keep(rescue_keep))
+                                        });
+                                        rvm.set_keep(rescue_keep);
+                                        rpool.clear();
+                                        let rroot = rpool.decode_u64(enc, len).expect("valid term");
+                                        ladder::adjudicate_rescue(
+                                            &cfg, rpool, rvm, rroot, job, &mut rsink,
+                                        )
+                                    });
+                                    let mut g = merged_ref.lock().unwrap();
+                                    record(&mut g, enc, len, &o, &rsink);
+                                });
+                            }
+                        }
+                    }
+                });
+                if !done.is_empty() {
+                    let mut g = merged_ref.lock().unwrap();
+                    for (enc, len, o, sink) in &done {
+                        record(&mut g, *enc, *len, o, sink);
+                    }
+                }
+            });
+        });
+        merged.into_inner().unwrap()
+    };
+    eprintln!(
+        "n={min_n}..{max_n}: {} terms, {} distinct nontrivial nfs ({:.1}s total)",
+        acc.total,
+        acc.table.len(),
+        t0.elapsed().as_secs_f64()
+    );
 
     // ---- Ω accounting (exact, units of 2^-64) ----
     let covered = acc.halt_mass + acc.diverge_mass + acc.unknown_mass;

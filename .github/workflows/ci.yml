@@ -44,7 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --workspace --all-features
-      # The engine must build with im-rc alone.
+      # The library engines must build with zero external dependencies.
       - run: cargo check --lib --no-default-features
 
   default-features:

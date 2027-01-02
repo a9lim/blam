@@ -2,7 +2,7 @@
 //! sector.  The cap-free syntax walk owns admission; this module is the
 //! independent complete-carrier audit oracle used by the differential tests.
 
-use std::collections::{HashMap, HashSet};
+use super::fasthash::{HashMap, HashSet};
 
 #[cfg(test)]
 use super::compiler::compiler_certificate;
@@ -13,7 +13,7 @@ use super::mark::{
     rs_is_canonical, Alpha, CDescriptor, CGam, Frame, FrameDescriptor, KdKey, KsHead, LogEntry, Lp,
     RetainCargo, TapeEntry,
 };
-use super::readback::{nf_carrier_and_columns_with, nf_gram_with, MachineKind, NfError};
+use super::readback::{nf_carrier_and_columns_with, nf_gram_from_carrier, MachineKind, NfError};
 use super::state::{Nf, NfState, NfTerminal, RunCore, Vert};
 use super::term::{binder_path, level, subterm, Dir, GateName, Term};
 use super::wire::CertEntries;
@@ -202,17 +202,17 @@ fn storage_ok(term: &Term, e: &KsHead) -> bool {
     }
 }
 
-fn add_alpha_bits_log(e: &LogEntry, bits: &mut HashMap<KdKey, HashSet<u8>>) {
+fn add_alpha_bits_log(e: &LogEntry, bits: &mut HashMap<KdKey, u8>) {
     let mut stack = vec![e];
     while let Some(e) = stack.pop() {
         match e {
             LogEntry::Alpha(a) => {
-                bits.entry(KdKey {
-                    gate: a.gate,
-                    instance: a.instance.clone(),
-                })
-                .or_default()
-                .insert(a.bit);
+                *bits
+                    .entry(KdKey {
+                        gate: a.gate,
+                        instance: maybe_project_lp(&a.instance),
+                    })
+                    .or_default() |= 1u8 << a.bit;
             }
             LogEntry::Lp(lp) => stack.extend(lp.slice.iter()),
             _ => {}
@@ -220,15 +220,15 @@ fn add_alpha_bits_log(e: &LogEntry, bits: &mut HashMap<KdKey, HashSet<u8>>) {
     }
 }
 
-fn add_alpha_bits_tape(e: &TapeEntry, bits: &mut HashMap<KdKey, HashSet<u8>>) {
+fn add_alpha_bits_tape(e: &TapeEntry, bits: &mut HashMap<KdKey, u8>) {
     match e {
         TapeEntry::Alpha(a) => {
-            bits.entry(KdKey {
-                gate: a.gate,
-                instance: a.instance.clone(),
-            })
-            .or_default()
-            .insert(a.bit);
+            *bits
+                .entry(KdKey {
+                    gate: a.gate,
+                    instance: maybe_project_lp(&a.instance),
+                })
+                .or_default() |= 1u8 << a.bit;
         }
         TapeEntry::Lp(lp) => {
             for e in &lp.slice {
@@ -240,15 +240,36 @@ fn add_alpha_bits_tape(e: &TapeEntry, bits: &mut HashMap<KdKey, HashSet<u8>>) {
 }
 
 fn add_live_keys_log(e: &LogEntry, out: &mut HashSet<KdKey>) {
-    let mut bits = HashMap::new();
-    add_alpha_bits_log(e, &mut bits);
-    out.extend(bits.into_keys());
+    let mut stack = vec![e];
+    while let Some(e) = stack.pop() {
+        match e {
+            LogEntry::Alpha(a) => {
+                out.insert(KdKey {
+                    gate: a.gate,
+                    instance: maybe_project_lp(&a.instance),
+                });
+            }
+            LogEntry::Lp(lp) => stack.extend(lp.slice.iter()),
+            _ => {}
+        }
+    }
 }
 
 fn add_live_keys_tape(e: &TapeEntry, out: &mut HashSet<KdKey>) {
-    let mut bits = HashMap::new();
-    add_alpha_bits_tape(e, &mut bits);
-    out.extend(bits.into_keys());
+    match e {
+        TapeEntry::Alpha(a) => {
+            out.insert(KdKey {
+                gate: a.gate,
+                instance: maybe_project_lp(&a.instance),
+            });
+        }
+        TapeEntry::Lp(lp) => {
+            for e in &lp.slice {
+                add_live_keys_log(e, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn add_live_keys_cargo(c: &RetainCargo, out: &mut HashSet<KdKey>) {
@@ -256,7 +277,7 @@ fn add_live_keys_cargo(c: &RetainCargo, out: &mut HashSet<KdKey>) {
         RetainCargo::Alpha(a) => {
             out.insert(KdKey {
                 gate: a.gate,
-                instance: a.instance.clone(),
+                instance: maybe_project_lp(&a.instance),
             });
         }
         RetainCargo::Lp(lp) => {
@@ -267,45 +288,47 @@ fn add_live_keys_cargo(c: &RetainCargo, out: &mut HashSet<KdKey>) {
     }
 }
 
-fn gamma_count_log(root: &LogEntry) -> usize {
-    let mut total = 0;
-    let mut stack = vec![root];
-    while let Some(e) = stack.pop() {
-        match e {
-            LogEntry::Gam(_) | LogEntry::Cgam(_) => total += 1,
-            LogEntry::Lp(lp) => stack.extend(lp.slice.iter()),
-            _ => {}
-        }
-    }
-    total
-}
-
-fn gamma_count_tape(e: &TapeEntry) -> usize {
-    match e {
-        TapeEntry::Gam(_) | TapeEntry::Cgam(_) => 1,
-        TapeEntry::Lp(lp) => lp.slice.iter().map(gamma_count_log).sum(),
-        _ => 0,
+fn log_has_rbl(root: &LogEntry) -> bool {
+    match root {
+        LogEntry::Rbl(_) => true,
+        LogEntry::Lp(lp) => lp_has_rbl(lp),
+        LogEntry::Alpha(a) => lp_has_rbl(&a.instance),
+        LogEntry::Cgam(g) => lp_has_rbl(&g.invoked),
+        LogEntry::Gam(_) => false,
     }
 }
 
-fn gamma_count_storage(e: &KsHead) -> usize {
-    match e {
-        KsHead::RetainWhole(RetainCargo::Lp(lp)) => lp.slice.iter().map(gamma_count_log).sum(),
-        _ => 0,
+fn lp_has_rbl(lp: &Lp) -> bool {
+    lp.slice.iter().any(log_has_rbl)
+}
+
+#[inline]
+fn maybe_project_lp(lp: &Lp) -> Lp {
+    if lp_has_rbl(lp) {
+        project_lp(lp)
+    } else {
+        lp.clone()
     }
 }
 
 fn bitfree_keys(ks: &[KsHead]) -> HashSet<KdKey> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for e in ks {
         match e {
             KsHead::Decode { gate, instance } => {
                 out.insert(KdKey {
                     gate: *gate,
-                    instance: instance.clone(),
+                    instance: maybe_project_lp(instance),
                 });
             }
-            KsHead::DeadBundle(keys) => out.extend(keys.iter().cloned()),
+            KsHead::DeadBundle(keys) => {
+                for k in keys {
+                    out.insert(KdKey {
+                        gate: k.gate,
+                        instance: maybe_project_lp(&k.instance),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -321,86 +344,224 @@ pub fn shadow_wf(compiled: &Compiled, state: &NfState) -> Vec<ShadowViolation> {
     shadow_wf_image_checked(compiled, state)
 }
 
+/// Count gammas on an unprojected log entry (`Rbl` projects to `Gam(H)`).
+fn gamma_count_log_raw(root: &LogEntry) -> usize {
+    let mut stack = vec![root];
+    let mut count = 0;
+    while let Some(e) = stack.pop() {
+        match e {
+            LogEntry::Gam(_) | LogEntry::Cgam(_) | LogEntry::Rbl(_) => count += 1,
+            LogEntry::Lp(lp) => stack.extend(lp.slice.iter()),
+            LogEntry::Alpha(a) => stack.extend(a.instance.slice.iter()),
+        }
+    }
+    count
+}
+
+fn gamma_count_tape_raw(entry: &TapeEntry) -> usize {
+    match entry {
+        TapeEntry::Gam(_) | TapeEntry::Cgam(_) | TapeEntry::Rbl(_) => 1,
+        TapeEntry::Lp(lp) => lp.slice.iter().map(gamma_count_log_raw).sum(),
+        _ => 0,
+    }
+}
+
+fn gamma_count_storage_raw(head: &KsHead) -> usize {
+    match head {
+        KsHead::RetainWhole(RetainCargo::Lp(lp)) => lp.slice.iter().map(gamma_count_log_raw).sum(),
+        _ => 0,
+    }
+}
+
+/// Cached per-`Shared<Vec<KsHead>>` properties for `validate` over a carrier.
+struct KsSummary {
+    all_ok: bool,
+    lifecycle_bad: bool,
+    stage_bad: bool,
+    gamma_count: usize,
+    burial: HashSet<KdKey>,
+    bitfree: HashSet<KdKey>,
+    cnot_continuations: Vec<Vec<Dir>>,
+}
+
+/// Cached per-`Shared<Vec<Frame>>` properties for `validate` over a carrier.
+struct RsSummary {
+    all_ok: bool,
+    duplicate_frame: bool,
+    frame_order_bad: bool,
+    keys: HashSet<KdKey>,
+    bits: HashMap<KdKey, u8>,
+}
+
+struct WfCache {
+    ks: HashMap<usize, KsSummary>,
+    rs: HashMap<usize, RsSummary>,
+}
+
+impl WfCache {
+    fn new() -> Self {
+        Self {
+            ks: HashMap::default(),
+            rs: HashMap::default(),
+        }
+    }
+
+    fn get_ks<'a>(
+        map: &'a mut HashMap<usize, KsSummary>,
+        term: &Term,
+        ks: &super::shared::Shared<Vec<KsHead>>,
+    ) -> &'a KsSummary {
+        let ptr = ks.as_ptr() as usize;
+        map.entry(ptr).or_insert_with(|| {
+            let all_ok = ks.iter().all(|e| storage_ok(term, e));
+            let mut lifecycle: HashMap<Lp, usize> = HashMap::default();
+            let mut cnot_continuations = Vec::new();
+            let mut burial = HashSet::default();
+            let mut gamma_count = 0usize;
+            for e in ks.iter() {
+                gamma_count += gamma_count_storage_raw(e);
+                match e {
+                    KsHead::CnotPark { invoked, .. } => {
+                        *lifecycle.entry(maybe_project_lp(invoked)).or_default() += 1;
+                    }
+                    KsHead::CnotHistory {
+                        invoked,
+                        continuation,
+                        ..
+                    } => {
+                        *lifecycle.entry(maybe_project_lp(invoked)).or_default() += 1;
+                        cnot_continuations.push(continuation.clone());
+                    }
+                    KsHead::RetainWhole(c) => add_live_keys_cargo(c, &mut burial),
+                    _ => {}
+                }
+            }
+            let lifecycle_bad = lifecycle.values().any(|&n| n > 1);
+            let stage_bad = ks.iter().skip(1).any(|e| matches!(e, KsHead::CnotStage(_)));
+            let bitfree = bitfree_keys(ks);
+            KsSummary {
+                all_ok,
+                lifecycle_bad,
+                stage_bad,
+                gamma_count,
+                burial,
+                bitfree,
+                cnot_continuations,
+            }
+        })
+    }
+
+    fn get_rs<'a>(
+        map: &'a mut HashMap<usize, RsSummary>,
+        term: &Term,
+        rs: &super::shared::Shared<Vec<Frame>>,
+    ) -> &'a RsSummary {
+        let ptr = rs.as_ptr() as usize;
+        map.entry(ptr).or_insert_with(|| {
+            let all_ok = rs
+                .iter()
+                .all(|f| f.bit <= 1 && lp_ok(term, &f.instance, true));
+            let mut keys = HashSet::default();
+            let mut duplicate_frame = false;
+            let mut bits: HashMap<KdKey, u8> = HashMap::default();
+            for f in rs.iter() {
+                let k = KdKey {
+                    gate: f.gate,
+                    instance: maybe_project_lp(&f.instance),
+                };
+                *bits.entry(k.clone()).or_default() |= 1u8 << f.bit;
+                if !keys.insert(k) {
+                    duplicate_frame = true;
+                }
+            }
+            let proj_rs: Vec<Frame> = rs.iter().map(project_frame).collect();
+            let frame_order_bad = !rs_is_canonical(rs) || !rs_is_canonical(&proj_rs);
+            RsSummary {
+                all_ok,
+                duplicate_frame,
+                frame_order_bad,
+                keys,
+                bits,
+            }
+        })
+    }
+
+    fn get_rs_ks<'a>(
+        &'a mut self,
+        term: &Term,
+        rs: &super::shared::Shared<Vec<Frame>>,
+        ks: &super::shared::Shared<Vec<KsHead>>,
+    ) -> (&'a RsSummary, &'a KsSummary) {
+        (
+            Self::get_rs(&mut self.rs, term, rs),
+            Self::get_ks(&mut self.ks, term, ks),
+        )
+    }
+}
+
 fn shadow_wf_image_checked(compiled: &Compiled, state: &NfState) -> Vec<ShadowViolation> {
+    let mut cache = WfCache::new();
+    shadow_wf_image_checked_cached(compiled, state, &mut cache)
+}
+
+fn shadow_wf_image_checked_cached(
+    compiled: &Compiled,
+    state: &NfState,
+    cache: &mut WfCache,
+) -> Vec<ShadowViolation> {
     let NfState::Run(run) = state else {
         return Vec::new();
     };
     let token = &run.token;
+    let (rs_info, ks_info) = cache.get_rs_ks(&compiled.term, &token.rs, &token.ks);
     if subterm(&compiled.term, &token.path).is_none()
+        || !rs_info.all_ok
+        || !ks_info.all_ok
+        || token.vb.is_some_and(|v| v.bit > 1 || v.k > 2)
         || token.log.iter().any(|e| !log_ok(&compiled.term, e, true))
         || token.tape.iter().any(|e| !tape_ok(&compiled.term, e))
-        || token
-            .rs
-            .iter()
-            .any(|f| f.bit > 1 || !lp_ok(&compiled.term, &f.instance, true))
-        || token.ks.iter().any(|e| !storage_ok(&compiled.term, e))
-        || token.vb.is_some_and(|v| v.bit > 1 || v.k > 2)
     {
         return vec![ShadowViolation::Grammar];
     }
-    let projected = projected_core(token);
 
     let mut bad = Vec::new();
-    let active = token
-        .ks
+    let active = ks_info
+        .cnot_continuations
         .iter()
-        .filter(|e| {
-            matches!(e, KsHead::CnotHistory { continuation, .. }
-                if path_prefix(&token.path, continuation))
-        })
+        .filter(|cont| path_prefix(&token.path, cont))
         .count();
     let defect = level(&token.path) as isize - token.log.len() as isize;
     if defect < 0 || defect as usize > active {
         bad.push(ShadowViolation::Level);
     }
 
-    let mut keys = HashSet::new();
-    let mut duplicate_frame = false;
-    for f in &token.rs {
-        if !keys.insert(KdKey {
-            gate: f.gate,
-            instance: f.instance.clone(),
-        }) {
-            duplicate_frame = true;
-        }
-    }
-    if duplicate_frame {
+    if rs_info.duplicate_frame {
         bad.push(ShadowViolation::DuplicateFrame);
     }
-    // The first half is the actual state-identity invariant; the second is
-    // exactly Python SW2 after its deep readback-to-kernel projection.
-    if !rs_is_canonical(&token.rs) || !rs_is_canonical(&projected.rs) {
+    if rs_info.frame_order_bad {
         bad.push(ShadowViolation::FrameOrder);
     }
 
-    let mut bits: HashMap<KdKey, HashSet<u8>> = HashMap::new();
-    for f in &token.rs {
-        bits.entry(KdKey {
-            gate: f.gate,
-            instance: f.instance.clone(),
-        })
-        .or_default()
-        .insert(f.bit);
-    }
+    let mut bits = rs_info.bits.clone();
     for e in &token.log {
         add_alpha_bits_log(e, &mut bits);
     }
     for e in &token.tape {
         add_alpha_bits_tape(e, &mut bits);
     }
-    if bits.values().any(|v| v.len() > 1) {
+    if bits.values().any(|&mask| mask.count_ones() > 1) {
         bad.push(ShadowViolation::BitConflict);
     }
 
     if let (Some(vb), Some(LogEntry::Lp(lp))) = (token.vb, token.log.first()) {
         let key = KdKey {
             gate: vb.gate,
-            instance: lp.clone(),
+            instance: maybe_project_lp(lp),
         };
-        if keys.contains(&key) {
+        if rs_info.keys.contains(&key) {
             bad.push(ShadowViolation::LiveVirtualFrame);
         }
-        let mut live = HashSet::new();
+        let mut live = HashSet::default();
         for e in &token.log {
             add_live_keys_log(e, &mut live);
         }
@@ -412,93 +573,83 @@ fn shadow_wf_image_checked(compiled: &Compiled, state: &NfState) -> Vec<ShadowVi
         }
     }
 
-    let mut lifecycle: HashMap<&Lp, usize> = HashMap::new();
-    for e in &token.ks {
-        match e {
-            KsHead::CnotPark { invoked, .. } | KsHead::CnotHistory { invoked, .. } => {
-                *lifecycle.entry(invoked).or_default() += 1;
-            }
-            _ => {}
-        }
-    }
-    if lifecycle.values().any(|n| *n > 1) {
+    if ks_info.lifecycle_bad {
         bad.push(ShadowViolation::Lifecycle);
     }
-    if token
-        .ks
-        .iter()
-        .skip(1)
-        .any(|e| matches!(e, KsHead::CnotStage(_)))
-    {
+    if ks_info.stage_bad {
         bad.push(ShadowViolation::StagePosition);
     }
 
-    // SW5 is a predicate of the projected kernel token. Deep RBL entries
-    // become gamma and nested RB delimiters become mu before counting.
-    let gammas: usize = projected.log.iter().map(gamma_count_log).sum::<usize>()
-        + projected.tape.iter().map(gamma_count_tape).sum::<usize>()
-        + projected.ks.iter().map(gamma_count_storage).sum::<usize>();
-    let mus = projected
-        .tape
-        .iter()
-        .filter(|e| matches!(e, TapeEntry::Mu(_) | TapeEntry::Cmu { .. }))
-        .count();
-    let answers = projected
-        .tape
-        .iter()
-        .filter(|e| matches!(e, TapeEntry::Ans(_, _)))
-        .count();
+    // SW5 directly on the unprojected token: deep RBL entries count as gamma
+    // and non-root RB delimiters count as mu.
+    let gammas: usize = token.log.iter().map(gamma_count_log_raw).sum::<usize>()
+        + token.tape.iter().map(gamma_count_tape_raw).sum::<usize>()
+        + ks_info.gamma_count;
+    let mut mus = 0usize;
+    let mut answers = 0usize;
+    let mut rho_count = 0usize;
+    let mut root_rb_count = 0usize;
+    for e in &token.tape {
+        match e {
+            TapeEntry::Mu(_) | TapeEntry::Cmu { .. } => mus += 1,
+            TapeEntry::Rb(r) => {
+                if r.output.is_empty() && r.code.is_empty() {
+                    root_rb_count += 1;
+                } else {
+                    mus += 1;
+                }
+            }
+            TapeEntry::Ans(_, _) => answers += 1,
+            TapeEntry::Rho => rho_count += 1,
+            _ => {}
+        }
+    }
     if gammas != mus + answers {
         bad.push(ShadowViolation::ProbeBalance);
     }
-    if token.tape.iter().filter(|e| **e == TapeEntry::Rho).count() != 0 {
-        // Composed tokens carry RB, not rho. The projected root check below
-        // accepts exactly one root RB at the tail.
-        bad.push(ShadowViolation::RootDelimiter);
-    } else if token
-        .tape
-        .iter()
-        .filter(|e| matches!(e, TapeEntry::Rb(r) if r.output.is_empty() && r.code.is_empty()))
-        .count()
-        != 1
+    if rho_count != 0
+        || root_rb_count != 1
         || !matches!(token.tape.last(), Some(TapeEntry::Rb(r)) if r.output.is_empty() && r.code.is_empty())
     {
         bad.push(ShadowViolation::RootDelimiter);
     }
 
-    let mut answerable = keys;
-    for e in &token.log {
-        add_live_keys_log(e, &mut answerable);
-    }
-    for e in &token.tape {
-        add_live_keys_tape(e, &mut answerable);
-    }
-    let mut burial = HashSet::new();
-    for e in &token.ks {
-        if let KsHead::RetainWhole(c) = e {
-            add_live_keys_cargo(c, &mut burial);
+    let mut exclusive_bad = false;
+    if !ks_info.bitfree.is_empty() {
+        let mut answerable = rs_info.keys.clone();
+        for e in &token.log {
+            add_live_keys_log(e, &mut answerable);
+        }
+        for e in &token.tape {
+            add_live_keys_tape(e, &mut answerable);
+        }
+        if answerable.iter().any(|k| ks_info.bitfree.contains(k))
+            || ks_info.burial.iter().any(|k| ks_info.bitfree.contains(k))
+        {
+            exclusive_bad = true;
         }
     }
-    let bitfree = bitfree_keys(&token.ks);
-    if answerable.union(&burial).any(|key| bitfree.contains(key)) {
+    if exclusive_bad {
         bad.push(ShadowViolation::StorageExclusivity);
     }
-    let mut tickets: HashMap<KdKey, usize> = HashMap::new();
+
+    let mut tickets: HashMap<KdKey, usize> = HashMap::default();
+    let mut live_buf: HashSet<KdKey> = HashSet::default();
     for e in &token.log {
-        let mut live = HashSet::new();
-        add_live_keys_log(e, &mut live);
-        for key in live {
+        live_buf.clear();
+        add_live_keys_log(e, &mut live_buf);
+        for key in live_buf.drain() {
             *tickets.entry(key).or_default() += 1;
         }
     }
     for e in &token.tape {
-        let mut live = HashSet::new();
-        add_live_keys_tape(e, &mut live);
-        for key in live {
+        live_buf.clear();
+        add_live_keys_tape(e, &mut live_buf);
+        for key in live_buf.drain() {
             *tickets.entry(key).or_default() += 1;
         }
     }
-    if tickets.values().any(|n| *n > 1) {
+    if tickets.values().any(|&n| n > 1) {
         bad.push(ShadowViolation::DuplicateTicket);
     }
     bad
@@ -737,7 +888,7 @@ fn gam_free(c: &RetainCargo) -> bool {
 }
 
 fn live_keys_cargo(c: &RetainCargo) -> HashSet<KdKey> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     add_live_keys_cargo(c, &mut out);
     out
 }
@@ -762,14 +913,14 @@ fn erased_keys(a: &Arrival, popped: &[Frame], retained: &[Frame]) -> HashSet<KdK
         }
     }
     for e in &a.tail {
-        let mut live = HashSet::new();
+        let mut live = HashSet::default();
         add_live_keys_tape(e, &mut live);
         for key in live {
             out.remove(&key);
         }
     }
     for e in &a.log {
-        let mut live = HashSet::new();
+        let mut live = HashSet::default();
         add_live_keys_log(e, &mut live);
         for key in live {
             out.remove(&key);
@@ -784,8 +935,8 @@ fn transparent(arrivals: &[Arrival], popkeys: &[KdKey]) -> bool {
     type BundleKey = (Vec<TapeEntry>, Vec<LogEntry>, Vec<KsHead>, Vec<Frame>);
     let popset: HashSet<KdKey> = popkeys.iter().cloned().collect();
     let mut has_data = false;
-    let mut fibres: HashMap<FibreKey, FibreValue> = HashMap::new();
-    let mut bundles: HashMap<BundleKey, HashMap<u8, HashSet<KdKey>>> = HashMap::new();
+    let mut fibres: HashMap<FibreKey, FibreValue> = HashMap::default();
+    let mut bundles: HashMap<BundleKey, HashMap<u8, HashSet<KdKey>>> = HashMap::default();
     for a in arrivals {
         if !gam_free(&a.cargo) {
             return false;
@@ -799,15 +950,15 @@ fn transparent(arrivals: &[Arrival], popkeys: &[KdKey]) -> bool {
         if popped.iter().any(|f| f.bit != a.slot) {
             return false;
         }
-        let mut bits = HashMap::new();
+        let mut bits: HashMap<KdKey, u8> = HashMap::default();
         match &a.cargo {
             RetainCargo::Alpha(alpha) => {
-                bits.entry(KdKey {
-                    gate: alpha.gate,
-                    instance: alpha.instance.clone(),
-                })
-                .or_insert_with(HashSet::new)
-                .insert(alpha.bit);
+                *bits
+                    .entry(KdKey {
+                        gate: alpha.gate,
+                        instance: alpha.instance.clone(),
+                    })
+                    .or_default() |= 1u8 << alpha.bit;
             }
             RetainCargo::Lp(lp) => {
                 for e in &lp.slice {
@@ -816,14 +967,14 @@ fn transparent(arrivals: &[Arrival], popkeys: &[KdKey]) -> bool {
             }
         }
         for f in &a.frames {
-            bits.entry(KdKey {
-                gate: f.gate,
-                instance: f.instance.clone(),
-            })
-            .or_insert_with(HashSet::new)
-            .insert(f.bit);
+            *bits
+                .entry(KdKey {
+                    gate: f.gate,
+                    instance: f.instance.clone(),
+                })
+                .or_default() |= 1u8 << f.bit;
         }
-        if bits.values().any(|v| v.len() > 1) {
+        if bits.values().any(|&v| v.count_ones() > 1) {
             return false;
         }
         if !popped.is_empty()
@@ -922,24 +1073,23 @@ pub fn validate(
         2,
         state_cap,
     )?;
-    let gram = nf_gram_with(
-        MachineKind::Gate2,
-        &compiled.term,
-        Some(certificate),
-        2,
-        state_cap,
-    )?;
-    let mut arrivals: HashMap<Vec<Dir>, Vec<Arrival>> = HashMap::new();
+    let gram = nf_gram_from_carrier(&carrier)?;
+    let mut arrivals: HashMap<Vec<Dir>, Vec<Arrival>> = HashMap::default();
     for state in &carrier.order {
         let NfState::Run(run) = state else {
             continue;
         };
-        let core = projected_core(&run.token);
-        if core.vb.is_none()
-            && core.path.last() == Some(&Dir::A)
-            && core.d == Vert::U
-            && matches!(core.log.first(), Some(LogEntry::Gam(_) | LogEntry::Cgam(_)))
+        let tok = &run.token;
+        // Guard on the raw token before projecting: `Rbl` projects to `Gam`.
+        if tok.vb.is_none()
+            && tok.path.last() == Some(&Dir::A)
+            && tok.d == Vert::U
+            && matches!(
+                tok.log.first(),
+                Some(LogEntry::Gam(_) | LogEntry::Cgam(_) | LogEntry::Rbl(_))
+            )
         {
+            let core = projected_core(tok);
             if let Some((slot, cargo, tail)) = arrival(&core) {
                 arrivals
                     .entry(core.path.clone())
@@ -979,19 +1129,55 @@ pub fn validate(
     }
 
     let wf_violations = if image_ok {
+        let mut cache = WfCache::new();
         carrier
             .order
             .iter()
-            .filter(|state| !shadow_wf_image_checked(compiled, state).is_empty())
+            .filter(|state| !shadow_wf_image_checked_cached(compiled, state, &mut cache).is_empty())
             .count()
     } else {
         carrier.order.len()
     };
-    let mut incoming: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
+    #[derive(Clone, Copy)]
+    struct TargetIn {
+        first_src: usize,
+        second_src: usize,
+        distinct_srcs: u8,
+        all_fire_h: bool,
+        has_custom: bool,
+    }
+    let mut incoming = vec![
+        TargetIn {
+            first_src: usize::MAX,
+            second_src: usize::MAX,
+            distinct_srcs: 0,
+            all_fire_h: true,
+            has_custom: false,
+        };
+        carrier.order.len()
+    ];
     let mut adapter_errors = 0;
     for (source, rows) in &carrier.columns {
         for (_, rule, target) in rows {
-            incoming.entry(*target).or_default().push((*source, rule));
+            let slot = &mut incoming[*target];
+            let s = *source;
+            if slot.distinct_srcs == 0 {
+                slot.first_src = s;
+                slot.distinct_srcs = 1;
+            } else if slot.distinct_srcs == 1 {
+                if s != slot.first_src {
+                    slot.second_src = s;
+                    slot.distinct_srcs = 2;
+                }
+            } else if slot.distinct_srcs == 2 && s != slot.first_src && s != slot.second_src {
+                slot.distinct_srcs = 3;
+            }
+            if rule.as_ref() != "fire-h" {
+                slot.all_fire_h = false;
+            }
+            if super::shadow::is_custom_rule(rule) {
+                slot.has_custom = true;
+            }
             if matches!(
                 rule.as_ref(),
                 "error-pop-err"
@@ -1004,12 +1190,14 @@ pub fn validate(
         }
     }
     let mut range_violations = 0;
-    for rows in incoming.values() {
-        let sources: HashSet<_> = rows.iter().map(|(s, _)| *s).collect();
-        if sources.len() > 1 && !(sources.len() == 2 && rows.iter().all(|(_, r)| *r == "fire-h")) {
+    for slot in &incoming {
+        if slot.distinct_srcs == 0 {
+            continue;
+        }
+        if slot.distinct_srcs > 1 && !(slot.distinct_srcs == 2 && slot.all_fire_h) {
             range_violations += 1;
         }
-        if rows.iter().any(|(_, r)| super::shadow::is_custom_rule(r)) && sources.len() != 1 {
+        if slot.has_custom && slot.distinct_srcs != 1 {
             range_violations += 1;
         }
     }
