@@ -570,14 +570,18 @@ halt-rounding slack equals the number of inexact divisions (96 units at
 
 ## Repository and release
 
-- The crate is 3.0.3: one `blam` binary over a `blc` substrate, the
+- The crate is 3.1.0: one `blam` binary over a `blc` substrate, the
   classical, quantum, and qALC pillars, and lab-gated research instruments.
   3.0 is a major release because `qalc`'s public types changed and a few
   internal helpers became crate-private; the GitHub release v3.0.0 lists
   every break. 3.0.1 through 3.0.3 change no default-feature interface;
   3.0.2 makes the lazy machine charge a step per readback job, so `--steps`
   is a hard cap, and 3.0.3 retires the lab-only `slots` and `selfint`
-  searches with the condensed self-interpreter record.
+  searches with the condensed self-interpreter record. 3.1.0 drops the
+  unused `im-rc` dependency (zero external dependencies in the library
+  crate), adds additive prefix-pruning and readback-memoization APIs, and
+  broadly optimizes all three pillars and drivers with exact bit-identical
+  outputs.
 - Generator-written Lean (the qALC exporters' composed-differential,
   canonical-sector and readback-Gram modules, and the certificate
   registries) is marked `linguist-generated` in `.gitattributes`, so
@@ -586,7 +590,8 @@ halt-rounding slack equals the number of inexact divisions (96 units at
   codec; older cache files are invalid. Nothing in `data/` uses either.
 - CI runs on pushes to `main` and pull requests into it, not on `dev`: one
   lint job (formatting, warning-free Clippy, rustdoc with warnings denied),
-  release tests with all features on Ubuntu plus an im-rc-only build check,
+  release tests with all features on Ubuntu plus a `--no-default-features`
+  zero-dependency library build check,
   and the census spot-check through 32 bits with the default-feature
   dispatcher test. Path-scoped workflows run the Lean certificates with the
   BB registry and exact bounds, qALC fixture determinism, and `ref/AIT`

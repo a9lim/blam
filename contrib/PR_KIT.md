@@ -16,7 +16,7 @@ instrumental, so they can be written out in full when the PRs go up.
 - `uni-rs`: one commit, `uni.rs` at the repo root. Not opened yet. It sits
   on upstream master as of 2026-09-23 (`c134cf1`) and adds one file, so it
   still merges cleanly.
-- Point blam links at the latest release tag (`v3.0.3`), which carries the
+- Point blam links at the latest release tag (`v3.1.0`), which carries the
   162 as the separated class's minimum, the 46-bit global floor in Lean, the
   Lean self-interpreter proofs, and the golf record
   (`docs/classical/golf.md`). The full self-interpreter research record is
