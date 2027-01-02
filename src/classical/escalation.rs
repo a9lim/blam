@@ -47,7 +47,7 @@
 //! saturate and charge i64::MAX, where an unshared walk would grind
 //! unboundedly; no census term reaches that regime.)
 
-use crate::classical::oracle::{no_nf, LView, NV};
+use crate::classical::oracle::{no_nf_work, LView, NV};
 use std::rc::Rc;
 
 /// Term with ⊥, mirroring BB.lhs's `L`. 1-based de Bruijn. `Var`/`Bot`
@@ -92,6 +92,8 @@ struct Meta {
     apps: u64,
     /// Contains ⊥ anywhere.
     bot: bool,
+    /// Contains any syntactic β-redex `App(Lam _, _)` anywhere.
+    has_redex: bool,
 }
 
 use LTerm::*;
@@ -163,6 +165,8 @@ impl LTerm {
 
     /// Lam+App node count: exactly the work the unshared walk charges to
     /// rebuild this subtree. O(1).
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn nodes_la(&self) -> u64 {
         let (l, a) = self.counts();
         l.saturating_add(a)
@@ -206,6 +210,7 @@ impl LTerm {
 ///
 /// Panics on ⊥: every call site holds either a normal form or a closed
 /// probe subject, both ⊥-free by construction.
+#[cfg(test)]
 pub(crate) fn emit_bits<S: crate::classical::machine::Sink>(t: &LTerm, sink: &mut S) {
     match t {
         Var(n) => sink.var(*n),
@@ -251,21 +256,587 @@ impl std::hash::Hash for LTerm {
     }
 }
 
-// The work meter lives in `oracle` and is shared: every node this engine
-// allocates AND every oracle predicate step decrements it. It bounds TOTAL
-// engine work — simplify cascades, substitution into huge bodies, oracle
-// recursion on huge redexes — none of which the redex-size capacity sees.
-// Armed by `normal_form`; i64::MAX (disarmed) outside it.
-use crate::classical::oracle::{spend_work, spend_work_n, work_exhausted, WORK};
+// =========================================================================
+// Arena-backed internal escalation engine (zero Rc malloc/drop, stack-
+// disciplined mutable Hist replacing im_rc::HashSet, and local &mut i64
+// work meter instead of per-node TLS lookups).
+// =========================================================================
 
-/// Bill the meter for a skipped traversal (see METER PARITY INVARIANT).
-fn charge(n: u64) {
-    spend_work_n(i64::try_from(n).unwrap_or(i64::MAX));
+/// Compact 4-byte handle for internal escalation terms.
+///
+/// Encoding:
+/// - `u32::MAX` (`E_BOT`): `⊥`
+/// - `u32::MAX - 1` (`E_EMPTY`): empty slot sentinel in [`FlatHist`]
+/// - bit 31 set (`E_VAR_BIT | n`, `n < 0x7FFF_FFFE`): inline `Var(n)`
+/// - bit 31 clear (`idx < 0x8000_0000`): index into [`Arena::nodes`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EId(u32);
+
+const E_BOT: EId = EId(u32::MAX);
+const E_EMPTY: EId = EId(u32::MAX - 1);
+const E_VAR_BIT: u32 = 1 << 31;
+
+impl EId {
+    #[inline(always)]
+    fn var(n: u32) -> Self {
+        debug_assert!(n < (E_VAR_BIT - 2));
+        EId(E_VAR_BIT | n)
+    }
+
+    #[inline(always)]
+    fn is_node(self) -> bool {
+        self.0 < E_VAR_BIT
+    }
+
+    #[inline(always)]
+    fn is_var(self) -> bool {
+        self.0 >= E_VAR_BIT && self.0 < E_EMPTY.0
+    }
+
+    #[inline(always)]
+    fn var_idx(self) -> u32 {
+        self.0 & !E_VAR_BIT
+    }
+}
+
+/// Compact 48-byte arena node: `b == E_EMPTY` encodes `Lam(a)`,
+/// otherwise `App(a, b)`.
+#[derive(Clone, Copy, Debug)]
+struct ENode {
+    a: EId,
+    b: EId,
+    m: Meta,
+}
+
+impl ENode {
+    #[inline(always)]
+    fn is_lam(&self) -> bool {
+        self.b == E_EMPTY
+    }
+}
+
+#[derive(Default)]
+struct Arena {
+    nodes: Vec<ENode>,
+}
+
+impl Arena {
+    #[inline(always)]
+    fn node(&self, id: EId) -> &ENode {
+        &self.nodes[id.0 as usize]
+    }
+
+    #[inline(always)]
+    fn bit_size(&self, id: EId) -> u64 {
+        if id.is_node() {
+            self.node(id).m.bits
+        } else if id == E_BOT {
+            1
+        } else {
+            id.var_idx() as u64 + 1
+        }
+    }
+
+    #[inline(always)]
+    fn hash64(&self, id: EId) -> u64 {
+        if id.is_node() {
+            self.node(id).m.hash
+        } else if id == E_BOT {
+            H_BOT
+        } else {
+            mix(H_VAR ^ id.var_idx() as u64)
+        }
+    }
+
+    #[inline(always)]
+    fn mf(&self, id: EId) -> u32 {
+        if id.is_node() {
+            self.node(id).m.mf
+        } else if id == E_BOT {
+            0
+        } else {
+            id.var_idx()
+        }
+    }
+
+    #[inline(always)]
+    fn counts(&self, id: EId) -> (u64, u64) {
+        if id.is_node() {
+            let m = &self.node(id).m;
+            (m.lams, m.apps)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline(always)]
+    fn nodes_la(&self, id: EId) -> u64 {
+        let (l, a) = self.counts(id);
+        l.saturating_add(a)
+    }
+
+    #[inline(always)]
+    fn has_bot(&self, id: EId) -> bool {
+        if id.is_node() {
+            self.node(id).m.bot
+        } else {
+            id == E_BOT
+        }
+    }
+
+    #[inline(always)]
+    fn has_redex(&self, id: EId) -> bool {
+        if id.is_node() {
+            self.node(id).m.has_redex
+        } else {
+            false
+        }
+    }
+
+    /// Fetch `(Meta, is_lam)` for any `EId` in a single lookup.
+    #[inline(always)]
+    fn meta_of(&self, id: EId) -> (Meta, bool) {
+        if id.is_node() {
+            let n = self.node(id);
+            (n.m, n.is_lam())
+        } else if id == E_BOT {
+            (
+                Meta {
+                    bits: 1,
+                    hash: H_BOT,
+                    mf: 0,
+                    lams: 0,
+                    apps: 0,
+                    bot: true,
+                    has_redex: false,
+                },
+                false,
+            )
+        } else {
+            let v = id.var_idx();
+            (
+                Meta {
+                    bits: v as u64 + 1,
+                    hash: mix(H_VAR ^ v as u64),
+                    mf: v,
+                    lams: 0,
+                    apps: 0,
+                    bot: false,
+                    has_redex: false,
+                },
+                false,
+            )
+        }
+    }
+
+    fn eq(&self, a: EId, b: EId) -> bool {
+        if a == b {
+            return true;
+        }
+        if !a.is_node() || !b.is_node() {
+            return false;
+        }
+        let na = self.node(a);
+        let nb = self.node(b);
+        if na.m.hash != nb.m.hash || na.m.bits != nb.m.bits || na.is_lam() != nb.is_lam() {
+            return false;
+        }
+        if na.is_lam() {
+            self.eq(na.a, nb.a)
+        } else {
+            self.eq(na.a, nb.a) && self.eq(na.b, nb.b)
+        }
+    }
+
+    #[inline(always)]
+    fn push_lam(&mut self, t: EId) -> EId {
+        let (tm, _) = self.meta_of(t);
+        let m = Meta {
+            bits: 2u64.saturating_add(tm.bits),
+            hash: mix(tm.hash ^ H_LAM),
+            mf: tm.mf.saturating_sub(1),
+            lams: tm.lams.saturating_add(1),
+            apps: tm.apps,
+            bot: tm.bot,
+            has_redex: tm.has_redex,
+        };
+        let id = EId(self.nodes.len() as u32);
+        self.nodes.push(ENode {
+            a: t,
+            b: E_EMPTY,
+            m,
+        });
+        id
+    }
+
+    #[inline(always)]
+    fn push_app(&mut self, f: EId, a: EId) -> EId {
+        let (fm, f_is_lam) = self.meta_of(f);
+        let (am, _) = self.meta_of(a);
+        let m = Meta {
+            bits: 2u64.saturating_add(fm.bits).saturating_add(am.bits),
+            hash: mix(fm.hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ am.hash ^ H_APP),
+            mf: fm.mf.max(am.mf),
+            lams: fm.lams.saturating_add(am.lams),
+            apps: fm.apps.saturating_add(am.apps).saturating_add(1),
+            bot: fm.bot || am.bot,
+            has_redex: f_is_lam || fm.has_redex || am.has_redex,
+        };
+        let id = EId(self.nodes.len() as u32);
+        self.nodes.push(ENode { a: f, b: a, m });
+        id
+    }
+
+    fn import_lterm(&mut self, t: &LTerm) -> EId {
+        match t {
+            Var(n) => EId::var(*n),
+            Bot => E_BOT,
+            Lam(x) => {
+                let b = self.import_lterm(&x.b);
+                self.push_lam(b)
+            }
+            App(x) => {
+                let f = self.import_lterm(&x.f);
+                let a = self.import_lterm(&x.a);
+                self.push_app(f, a)
+            }
+        }
+    }
+
+    fn import_pool(&mut self, pool: &crate::classical::machine::Pool, id: u32) -> EId {
+        use crate::classical::machine::Node;
+        match pool.node(id) {
+            Node::Var(n) => EId::var(n),
+            Node::Lam(b) => {
+                let b = self.import_pool(pool, b);
+                self.push_lam(b)
+            }
+            Node::App(f, a) => {
+                let f = self.import_pool(pool, f);
+                let a = self.import_pool(pool, a);
+                self.push_app(f, a)
+            }
+        }
+    }
+
+    fn export_lterm(&self, id: EId) -> LTerm {
+        if id == E_BOT {
+            return Bot;
+        }
+        if id.is_var() {
+            return Var(id.var_idx());
+        }
+        let n = self.node(id);
+        if n.is_lam() {
+            Lam(Rc::new(LamN {
+                b: self.export_lterm(n.a),
+                m: n.m,
+            }))
+        } else {
+            App(Rc::new(AppN {
+                f: self.export_lterm(n.a),
+                a: self.export_lterm(n.b),
+                m: n.m,
+            }))
+        }
+    }
+
+    fn emit_to_pool_memo(
+        &self,
+        id: EId,
+        pool: &mut crate::classical::machine::Pool,
+        gen: u32,
+        memo: &mut [(u32, EId, u32)],
+    ) -> u32 {
+        use crate::classical::machine::Node;
+        if id.is_var() {
+            return pool.push(Node::Var(id.var_idx()));
+        }
+        debug_assert!(id.is_node(), "emit_to_pool on ⊥");
+        let slot = (id.0 as usize) & (memo.len() - 1);
+        let (mg, me, mp) = memo[slot];
+        if mg == gen && me == id {
+            return mp;
+        }
+        let n = self.node(id);
+        let pid = if n.is_lam() {
+            let b = self.emit_to_pool_memo(n.a, pool, gen, memo);
+            pool.push(Node::Lam(b))
+        } else {
+            let f = self.emit_to_pool_memo(n.a, pool, gen, memo);
+            let a = self.emit_to_pool_memo(n.b, pool, gen, memo);
+            pool.push(Node::App(f, a))
+        };
+        memo[slot] = (gen, id, pid);
+        pid
+    }
+}
+
+impl LView for (&Arena, EId) {
+    #[inline(always)]
+    fn node(self) -> NV<Self> {
+        let (arena, id) = self;
+        if id.is_node() {
+            let n = arena.node(id);
+            if n.is_lam() {
+                NV::Lam((arena, n.a))
+            } else {
+                NV::App((arena, n.a), (arena, n.b))
+            }
+        } else if id == E_BOT {
+            NV::Bot
+        } else {
+            NV::Var(id.var_idx())
+        }
+    }
+}
+
+/// Tombstone-free open-addressed hash set of [`EId`]s with O(1) backward-shift
+/// undo, replacing `im_rc::HashSet` on the strictly stack-disciplined redex
+/// history in `bb_nf`.
+struct FlatHist {
+    slots: Vec<(u64, EId)>,
+    len: usize,
+}
+
+impl FlatHist {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        if self.len != 0 {
+            self.slots.fill((0, E_EMPTY));
+            self.len = 0;
+        }
+    }
+
+    fn shrink_if_huge(&mut self) {
+        if self.slots.capacity() > 4096 {
+            self.slots = Vec::new();
+            self.len = 0;
+        } else {
+            self.clear();
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            16
+        } else {
+            self.slots.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, E_EMPTY); new_cap];
+        for &(h, id) in &self.slots {
+            if id != E_EMPTY {
+                let mut i = (h as usize) & mask;
+                while next[i].1 != E_EMPTY {
+                    i = (i + 1) & mask;
+                }
+                next[i] = (h, id);
+            }
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn contains(&self, arena: &Arena, id: EId) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let h = arena.hash64(id);
+        let mask = self.slots.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            let (sh, sid) = self.slots[i];
+            if sid == E_EMPTY {
+                return false;
+            }
+            if sh == h && arena.eq(sid, id) {
+                return true;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Returns `true` if `id` was newly inserted (so the caller must undo it).
+    #[inline]
+    fn insert(&mut self, arena: &Arena, id: EId) -> bool {
+        if (self.len + 1) * 3 > self.slots.len() * 2 {
+            self.grow();
+        }
+        let h = arena.hash64(id);
+        let mask = self.slots.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            let (sh, sid) = self.slots[i];
+            if sid == E_EMPTY {
+                self.slots[i] = (h, id);
+                self.len += 1;
+                return true;
+            }
+            if sh == h && arena.eq(sid, id) {
+                return false;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, arena: &Arena, id: EId) {
+        let h = arena.hash64(id);
+        let mask = self.slots.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            let (sh, sid) = self.slots[i];
+            if sid == E_EMPTY {
+                return;
+            }
+            if sh == h && arena.eq(sid, id) {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        self.len -= 1;
+        let mut hole = i;
+        loop {
+            i = (i + 1) & mask;
+            let (sh, sid) = self.slots[i];
+            if sid == E_EMPTY {
+                self.slots[hole] = (0, E_EMPTY);
+                return;
+            }
+            let ideal = (sh as usize) & mask;
+            if hole.wrapping_sub(ideal) & mask < i.wrapping_sub(ideal) & mask {
+                self.slots[hole] = (sh, sid);
+                hole = i;
+            }
+        }
+    }
+}
+
+struct EscCtx {
+    arena: Arena,
+    hists: Vec<FlatHist>,
+    work: i64,
+}
+
+impl EscCtx {
+    fn new() -> Self {
+        Self {
+            arena: Arena::default(),
+            hists: vec![FlatHist::new()],
+            work: i64::MAX,
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.arena.nodes.capacity() > (1 << 20) {
+            self.arena.nodes = Vec::with_capacity(4096);
+        } else {
+            self.arena.nodes.clear();
+        }
+        for h in &mut self.hists {
+            h.shrink_if_huge();
+        }
+        if self.hists.len() > 32 {
+            self.hists.truncate(32);
+        }
+        self.work = i64::MAX;
+    }
+
+    #[inline(always)]
+    fn charge(&mut self, n: u64) {
+        self.work = self
+            .work
+            .saturating_sub(i64::try_from(n).unwrap_or(i64::MAX));
+    }
+
+    #[inline(always)]
+    fn lam(&mut self, t: EId) -> EId {
+        self.work -= 1;
+        self.arena.push_lam(t)
+    }
+
+    #[inline(always)]
+    fn lam_reuse(&mut self, orig: EId, old_b: EId, new_b: EId) -> EId {
+        if new_b == old_b {
+            self.work -= 1;
+            orig
+        } else {
+            self.lam(new_b)
+        }
+    }
+
+    #[inline(always)]
+    fn app(&mut self, f: EId, a: EId) -> EId {
+        self.work -= 1;
+        self.arena.push_app(f, a)
+    }
+
+    #[inline(always)]
+    fn app_reuse(&mut self, orig: EId, old_f: EId, old_a: EId, new_f: EId, new_a: EId) -> EId {
+        if new_f == old_f && new_a == old_a {
+            self.work -= 1;
+            orig
+        } else {
+            self.app(new_f, new_a)
+        }
+    }
+}
+
+thread_local! {
+    static ESC_CTX: std::cell::RefCell<EscCtx> = std::cell::RefCell::new(EscCtx::new());
+}
+
+struct EscGuard(Option<EscCtx>);
+
+impl EscGuard {
+    fn take(work: i64) -> Self {
+        let mut ctx = ESC_CTX.with(|c| std::mem::replace(&mut *c.borrow_mut(), EscCtx::new()));
+        ctx.arena.nodes.clear();
+        for h in &mut ctx.hists {
+            h.clear();
+        }
+        ctx.work = work;
+        EscGuard(Some(ctx))
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut EscCtx {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for EscGuard {
+    fn drop(&mut self) {
+        if let Some(mut ctx) = self.0.take() {
+            ctx.reset();
+            let _ = ESC_CTX.try_with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = ctx;
+                }
+            });
+        }
+    }
 }
 
 pub(crate) fn lam(t: LTerm) -> LTerm {
-    spend_work();
     let (l, a) = t.counts();
+    let has_redex = match &t {
+        Lam(x) => x.m.has_redex,
+        App(x) => x.m.has_redex,
+        _ => false,
+    };
     let m = Meta {
         bits: 2u64.saturating_add(t.bit_size()),
         hash: mix(t.hash64() ^ H_LAM),
@@ -273,14 +844,25 @@ pub(crate) fn lam(t: LTerm) -> LTerm {
         lams: l.saturating_add(1),
         apps: a,
         bot: t.has_bot(),
+        has_redex,
     };
     Lam(Rc::new(LamN { b: t, m }))
 }
 
 pub(crate) fn app(f: LTerm, a: LTerm) -> LTerm {
-    spend_work();
     let (fl, fa) = f.counts();
     let (al, aa) = a.counts();
+    let f_is_lam = matches!(f, Lam(_));
+    let f_redex = match &f {
+        Lam(x) => x.m.has_redex,
+        App(x) => x.m.has_redex,
+        _ => false,
+    };
+    let a_redex = match &a {
+        Lam(x) => x.m.has_redex,
+        App(x) => x.m.has_redex,
+        _ => false,
+    };
     let m = Meta {
         bits: 2u64
             .saturating_add(f.bit_size())
@@ -290,167 +872,253 @@ pub(crate) fn app(f: LTerm, a: LTerm) -> LTerm {
         lams: fl.saturating_add(al),
         apps: fa.saturating_add(aa).saturating_add(1),
         bot: f.has_bot() || a.has_bot(),
+        has_redex: f_is_lam || f_redex || a_redex,
     };
     App(Rc::new(AppN { f, a, m }))
 }
 
-fn shift(t: &LTerm, d: i64, cutoff: u32) -> LTerm {
-    if t.mf() < cutoff {
-        // No variable at or above the cutoff: the unshared walk rebuilds the
-        // term unchanged, one charge per Lam/App. Same charge, no walk.
-        charge(t.nodes_la());
-        return t.clone();
+fn shift_uncharged(arena: &mut Arena, t: EId, d: i64, cutoff: u32) -> EId {
+    if d == 0 || arena.mf(t) < cutoff {
+        return t;
     }
-    match t {
-        Var(n) => Var((*n as i64 + d) as u32), // n ≥ cutoff here
-        Lam(x) => lam(shift(&x.b, d, cutoff + 1)),
-        App(x) => app(shift(&x.f, d, cutoff), shift(&x.a, d, cutoff)),
-        Bot => Bot,
-    }
-}
-
-fn subst(t: &LTerm, j: u32, s: &LTerm) -> LTerm {
-    if t.mf() < j {
-        // Var j cannot occur. Old walk: rebuilt t (nodes charge) and
-        // shifted s once per Lam passed (nodes(s) each, shift-invariant).
-        charge(
-            t.nodes_la()
-                .saturating_add(t.counts().0.saturating_mul(s.nodes_la())),
-        );
-        return t.clone();
-    }
-    match t {
-        Var(n) => {
-            if *n == j {
-                s.clone()
+    if t.is_node() {
+        let n = *arena.node(t);
+        if n.is_lam() {
+            let b2 = shift_uncharged(arena, n.a, d, cutoff + 1);
+            if b2 == n.a {
+                t
             } else {
-                Var(*n)
+                arena.push_lam(b2)
+            }
+        } else {
+            let f2 = shift_uncharged(arena, n.a, d, cutoff);
+            let a2 = shift_uncharged(arena, n.b, d, cutoff);
+            if f2 == n.a && a2 == n.b {
+                t
+            } else {
+                arena.push_app(f2, a2)
             }
         }
-        Lam(x) => lam(subst(&x.b, j + 1, &shift(s, 1, 1))),
-        App(x) => app(subst(&x.f, j, s), subst(&x.a, j, s)),
-        Bot => Bot,
+    } else if t == E_BOT {
+        E_BOT
+    } else {
+        EId::var((t.var_idx() as i64 + d) as u32)
     }
 }
 
-fn beta(body: &LTerm, arg: &LTerm) -> LTerm {
-    shift(&subst(body, 1, &shift(arg, 1, 1)), -1, 1)
+/// Single-pass fused β-contraction `shift(-1, 1, subst(body, 1, shift(+1, 1, arg)))`
+/// with exact work-meter parity against the 3-pass specification.
+fn beta_e(ctx: &mut EscCtx, body: EId, arg: EId) -> EId {
+    let arg_la = ctx.arena.nodes_la(arg);
+    // Pass 1 (`shift_e(arg, 1, 1)`): always charges `nodes_la(arg)`.
+    ctx.charge(arg_la);
+    // Deferred shifts of `arg` by `(j - 1)` above cutoff 1, materialized on demand.
+    let mut cache = [E_EMPTY; 16];
+    cache[0] = arg;
+    let res = subst_beta_e(ctx, body, 1, arg, arg_la, &mut cache);
+    // Pass 3 (`shift_e(sub, -1, 1)`): `nodes_la(sub) == nodes_la(res)`.
+    ctx.charge(ctx.arena.nodes_la(res));
+    res
 }
 
-fn noccur(i: u32, t: &LTerm) -> u32 {
-    if t.mf() < i {
+fn subst_beta_e(
+    ctx: &mut EscCtx,
+    t: EId,
+    j: u32,
+    arg: EId,
+    arg_la: u64,
+    cache: &mut [EId; 16],
+) -> EId {
+    if ctx.arena.mf(t) < j {
+        // Neither Var(j) nor any free var > j occurs in `t`: both Pass 2 and
+        // Pass 3 leave `t` unchanged. Charge exact Pass 2 cost here (Pass 3
+        // is charged once on the top-level result).
+        let (l, a) = ctx.arena.counts(t);
+        let charge_n = l.saturating_add(a).saturating_add(l.saturating_mul(arg_la));
+        ctx.charge(charge_n);
+        return t;
+    }
+    if t.is_node() {
+        let n = *ctx.arena.node(t);
+        if n.is_lam() {
+            // Pass 2 shifted `s` under every Lam (always charging `arg_la`).
+            ctx.charge(arg_la);
+            let b2 = subst_beta_e(ctx, n.a, j + 1, arg, arg_la, cache);
+            ctx.lam_reuse(t, n.a, b2)
+        } else {
+            let f2 = subst_beta_e(ctx, n.a, j, arg, arg_la, cache);
+            let a2 = subst_beta_e(ctx, n.b, j, arg, arg_la, cache);
+            ctx.app_reuse(t, n.a, n.b, f2, a2)
+        }
+    } else if t == E_BOT {
+        E_BOT
+    } else {
+        let v = t.var_idx();
+        if v == j {
+            let d = (j - 1) as usize;
+            if d < cache.len() {
+                if cache[d] == E_EMPTY {
+                    cache[d] = shift_uncharged(&mut ctx.arena, arg, d as i64, 1);
+                }
+                cache[d]
+            } else {
+                shift_uncharged(&mut ctx.arena, arg, d as i64, 1)
+            }
+        } else if v > j {
+            EId::var(v - 1)
+        } else {
+            t
+        }
+    }
+}
+
+fn noccur_e(arena: &Arena, i: u32, t: EId) -> u32 {
+    if arena.mf(t) < i {
         return 0; // allocation-free under the unshared walk too: no charge
     }
-    match t {
-        Var(n) => (*n == i) as u32,
-        Lam(x) => noccur(i + 1, &x.b),
-        App(x) => noccur(i, &x.f) + noccur(i, &x.a),
-        Bot => 0,
+    if t.is_node() {
+        let n = arena.node(t);
+        if n.is_lam() {
+            noccur_e(arena, i + 1, n.a)
+        } else {
+            noccur_e(arena, i, n.a) + noccur_e(arena, i, n.b)
+        }
+    } else if t == E_BOT {
+        0
+    } else {
+        (t.var_idx() == i) as u32
     }
 }
 
 /// BB.lhs `simplify`: semantics-preserving argument canonicalization.
-/// Private: it charges the shared work meter, so it is only meaningful
-/// inside an armed `normal_form*` run.
-fn simplify(t: &LTerm) -> LTerm {
-    if t.counts().1 == 0 {
-        // App-free ⇒ simplify is the identity; the unshared walk charges one per Lam.
-        charge(t.counts().0);
-        return t.clone();
+fn simplify_e(ctx: &mut EscCtx, t: EId) -> EId {
+    if !ctx.arena.has_redex(t) {
+        // Redex-free ⇒ simplify is the identity; the unshared walk charges one per Lam/App.
+        ctx.charge(ctx.arena.nodes_la(t));
+        return t;
     }
-    match t {
-        Lam(x) => lam(simplify(&x.b)),
-        App(x) => {
-            let a = simplify(&x.f);
-            if let Lam(an) = &a {
+    if !t.is_node() {
+        return t;
+    }
+    let n = *ctx.arena.node(t);
+    if n.is_lam() {
+        let b2 = simplify_e(ctx, n.a);
+        ctx.lam_reuse(t, n.a, b2)
+    } else {
+        let (xf, xa) = (n.a, n.b);
+        let a = simplify_e(ctx, xf);
+        if a.is_node() {
+            let an = *ctx.arena.node(a);
+            if an.is_lam() {
+                let an_b = an.a;
                 // Variable argument: contract, no duplication possible.
-                if matches!(&x.a, Var(_)) {
-                    return simplify(&beta(&an.b, &x.a));
+                if xa.is_var() {
+                    let b = beta_e(ctx, an_b, xa);
+                    return simplify_e(ctx, b);
                 }
                 // Specialize the body against the argument, then contract
                 // if the bound variable is used at most once.
-                let body2 = simp_a(&an.b, &x.a);
-                if noccur(1, &body2) <= 1 {
-                    return simplify(&beta(&body2, &x.a));
+                let body2 = simp_a_e(ctx, an_b, xa);
+                if noccur_e(&ctx.arena, 1, body2) <= 1 {
+                    let b = beta_e(ctx, body2, xa);
+                    return simplify_e(ctx, b);
                 }
             }
-            app(a, simplify(&x.a))
         }
-        _ => t.clone(),
+        let a_arg = simplify_e(ctx, xa);
+        ctx.app_reuse(t, xf, xa, a, a_arg)
     }
 }
 
 /// Refine `body` knowing its argument: erasing-λ arguments ⊥ their own
 /// arguments; identity arguments collapse their applications.
-fn simp_a(body: &LTerm, arg: &LTerm) -> LTerm {
-    if let Lam(x) = arg {
-        if noccur(1, &x.b) == 0 {
-            return simp_e(1, body);
-        }
-        if x.b == Var(1) {
-            return simp_i(1, body);
+fn simp_a_e(ctx: &mut EscCtx, body: EId, arg: EId) -> EId {
+    if arg.is_node() {
+        let an = *ctx.arena.node(arg);
+        if an.is_lam() {
+            let b = an.a;
+            if noccur_e(&ctx.arena, 1, b) == 0 {
+                return simp_e_e(ctx, 1, body);
+            }
+            if b == EId::var(1) {
+                return simp_i_e(ctx, 1, body);
+            }
         }
     }
-    body.clone()
+    body
 }
 
 /// Var i will be bound to an erasing function: its arguments are dead.
-fn simp_e(i: u32, t: &LTerm) -> LTerm {
-    if t.mf() < i {
+fn simp_e_e(ctx: &mut EscCtx, i: u32, t: EId) -> EId {
+    if ctx.arena.mf(t) < i {
         // Var i absent: the unshared walk rebuilds everything unchanged.
-        charge(t.nodes_la());
-        return t.clone();
+        ctx.charge(ctx.arena.nodes_la(t));
+        return t;
     }
-    match t {
-        App(x) => {
-            if x.f == Var(i) {
-                app(Var(i), Bot)
-            } else {
-                app(simp_e(i, &x.f), simp_e(i, &x.a))
-            }
+    if !t.is_node() {
+        return t;
+    }
+    let n = *ctx.arena.node(t);
+    if n.is_lam() {
+        let b2 = simp_e_e(ctx, i + 1, n.a);
+        ctx.lam_reuse(t, n.a, b2)
+    } else if n.a == EId::var(i) {
+        if n.b == E_BOT {
+            ctx.work -= 1;
+            t
+        } else {
+            ctx.app(EId::var(i), E_BOT)
         }
-        Lam(x) => lam(simp_e(i + 1, &x.b)),
-        _ => t.clone(),
+    } else {
+        let f2 = simp_e_e(ctx, i, n.a);
+        let a2 = simp_e_e(ctx, i, n.b);
+        ctx.app_reuse(t, n.a, n.b, f2, a2)
     }
 }
 
 /// Var i will be bound to the identity: its applications collapse.
-fn simp_i(i: u32, t: &LTerm) -> LTerm {
-    if t.mf() < i {
-        charge(t.nodes_la());
-        return t.clone();
+fn simp_i_e(ctx: &mut EscCtx, i: u32, t: EId) -> EId {
+    if ctx.arena.mf(t) < i {
+        ctx.charge(ctx.arena.nodes_la(t));
+        return t;
     }
-    match t {
-        App(x) => {
-            if x.f == Var(i) {
-                simp_i(i, &x.a)
-            } else {
-                app(simp_i(i, &x.f), simp_i(i, &x.a))
-            }
-        }
-        Lam(x) => lam(simp_i(i + 1, &x.b)),
-        _ => t.clone(),
+    if !t.is_node() {
+        return t;
+    }
+    let n = *ctx.arena.node(t);
+    if n.is_lam() {
+        let b2 = simp_i_e(ctx, i + 1, n.a);
+        ctx.lam_reuse(t, n.a, b2)
+    } else if n.a == EId::var(i) {
+        simp_i_e(ctx, i, n.b)
+    } else {
+        let f2 = simp_i_e(ctx, i, n.a);
+        let a2 = simp_i_e(ctx, i, n.b);
+        ctx.app_reuse(t, n.a, n.b, f2, a2)
     }
 }
 
 /// Replace variables free at depth `d` by ⊥ (BB.lhs `botFree`).
-fn bot_free(d: u32, t: &LTerm) -> LTerm {
-    if t.mf() <= d {
+fn bot_free_e(ctx: &mut EscCtx, d: u32, t: EId) -> EId {
+    if ctx.arena.mf(t) <= d {
         // No variable free above depth d: the unshared walk rebuilds unchanged.
-        charge(t.nodes_la());
-        return t.clone();
+        ctx.charge(ctx.arena.nodes_la(t));
+        return t;
     }
-    match t {
-        Var(n) => {
-            if *n > d {
-                Bot
-            } else {
-                Var(*n)
-            }
+    if t.is_node() {
+        let n = *ctx.arena.node(t);
+        if n.is_lam() {
+            let b2 = bot_free_e(ctx, d + 1, n.a);
+            ctx.lam_reuse(t, n.a, b2)
+        } else {
+            let f2 = bot_free_e(ctx, d, n.a);
+            let a2 = bot_free_e(ctx, d, n.b);
+            ctx.app_reuse(t, n.a, n.b, f2, a2)
         }
-        Lam(x) => lam(bot_free(d + 1, &x.b)),
-        App(x) => app(bot_free(d, &x.f), bot_free(d, &x.a)),
-        Bot => Bot,
+    } else if t == E_BOT || t.var_idx() > d {
+        E_BOT
+    } else {
+        t
     }
 }
 
@@ -472,29 +1140,6 @@ pub enum NoNf {
     },
     /// Resource exhausted before a verdict — the reason says which.
     Unknown(Why),
-}
-
-/// Restore a `Cell` thread-local on scope exit — including on an early
-/// `?` return or a panic. The engine's ambient state (work meter,
-/// no-whnf marker) used to be reset by hand at the single success path,
-/// so a panicking term left a poisoned meter behind for every later
-/// term on that rayon worker.
-struct Restore<T: Copy + 'static> {
-    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
-    old: T,
-}
-
-impl<T: Copy + 'static> Restore<T> {
-    fn set(key: &'static std::thread::LocalKey<std::cell::Cell<T>>, new: T) -> Restore<T> {
-        let old = key.with(|c| c.replace(new));
-        Restore { key, old }
-    }
-}
-
-impl<T: Copy + 'static> Drop for Restore<T> {
-    fn drop(&mut self) {
-        self.key.with(|c| c.set(self.old));
-    }
 }
 
 /// Per-run engine settings, fixed for the duration of one `normal_form*`
@@ -575,25 +1220,8 @@ pub static REDLOOP_FIRES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub static REDLOOP_FUEL_REJECTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
 impl crate::classical::machine::Pool {
-    /// Build `t` into the arena directly, returning the root index.
-    ///
-    /// Lives here rather than beside `Pool::from_term` because `LamN` and
-    /// `AppN` keep their fields private to this module — the cached
-    /// `Meta` is only trustworthy if nothing outside can take a term
-    /// apart and put it back together.
-    ///
-    /// Exactly the term `decode_str(emit_bits(t))` produced, without the
-    /// bit-`String` in between: `emit_bits` writes `00`/`01`/`1ⁿ0` for
-    /// Lam/App/Var and `decode` reads those back as Lam/App/Var, so the
-    /// round trip was the identity on structure. `Bot` is `unreachable!`
-    /// in both, and for the same reason — the probe callers check
-    /// `has_bot` first.
-    // Named for symmetry with `Pool::from_term`, which is the same
-    // method for `blc::Term` and has the same `&mut self` shape; it
-    // escapes `wrong_self_convention` only because it is exported and
-    // clippy defaults to `avoid-breaking-exported-api`. Both append into
-    // an existing arena rather than constructing a `Pool`.
     #[allow(clippy::wrong_self_convention)]
     fn from_lterm(&mut self, t: &LTerm) -> u32 {
         use crate::classical::machine::Node;
@@ -613,122 +1241,156 @@ impl crate::classical::machine::Pool {
     }
 }
 
-// One (Pool, Machine) per rayon worker, reused across every probe that
-// worker runs. `probe_nf` used to build both from scratch per call —
-// two fresh arenas plus a bit-`String`, for a run bounded at a few
-// thousand β. Reuse is state-free: `Pool::clear` resets the arena and
-// `Machine::normalize_capped` clears its own semantic state on entry,
-// so a reused pair gives bit-identical verdicts, β counts and
-// transition counts. Not re-entrant, and does not need to be — probes
-// run on the pure KN machine, which never calls back into this engine.
-// What the pair retains between probes is bounded by the machine's own
-// arena-release rule (`normalize_capped`'s KEEP), so a worker holds a
-// working buffer, not a probe's peak.
-thread_local! {
-    static PROBE: std::cell::RefCell<(
-        crate::classical::machine::Pool,
-        crate::classical::machine::Machine,
-    )> = std::cell::RefCell::new((
-        crate::classical::machine::Pool::new(),
-        crate::classical::machine::Machine::new(),
-    ));
+/// Reusable byte-buffer bit sink for `redloop` probes (exact bit-stream
+/// equality without per-probe `String` allocation).
+#[derive(Default)]
+struct BytesSink(Vec<u8>);
+
+impl crate::classical::machine::Sink for BytesSink {
+    #[inline]
+    fn zero(&mut self) {
+        self.0.push(b'0');
+    }
+    #[inline]
+    fn one(&mut self) {
+        self.0.push(b'1');
+    }
+    #[inline]
+    fn lam(&mut self) {
+        self.0.extend_from_slice(b"00");
+    }
+    #[inline]
+    fn app(&mut self) {
+        self.0.extend_from_slice(b"01");
+    }
+    #[inline]
+    fn var(&mut self, n: u32) {
+        let len = self.0.len();
+        self.0.resize(len + n as usize, b'1');
+        self.0.push(b'0');
+    }
 }
 
-/// Bounded pure normalization of a closed ⊥-free LTerm on the KN
-/// machine; `None` on fuel-out (recorded in REDLOOP_FUEL_REJECTS).
-/// `fuel` is [`EngineCfg::probe_fuel`]; the telemetry says whether the
-/// census result is fuel-sensitive at a given setting.
-///
-/// Returns the normal form's full bit string, and that is deliberate:
-/// `redloop` fires on `nf(A) == nf(Q(A))`, and the certificate's
-/// soundness is exactly the claim that those two normal forms are the
-/// same term. A hash or digest here would turn a collision into a false
-/// divergence proof — an unsound census row, not a slow one. The
-/// comparison stays exact string equality.
-fn probe_nf(fuel: u64, t: &LTerm) -> Option<String> {
-    PROBE.with(|cell| {
-        let (pool, vm) = &mut *cell.borrow_mut();
-        pool.clear();
-        let root = pool.from_lterm(t);
-        let mut sink = crate::classical::machine::StringSink::default();
-        if vm.normalize(pool, root, fuel, &mut sink).is_err() {
-            REDLOOP_FUEL_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
+const EMIT_MEMO_SLOTS: usize = 4096;
+
+struct ProbeBuf {
+    pool: crate::classical::machine::Pool,
+    vm: crate::classical::machine::Machine,
+    buf_a: BytesSink,
+    buf_q: BytesSink,
+    emit_memo: Vec<(u32, EId, u32)>,
+    emit_gen: u32,
+}
+
+impl ProbeBuf {
+    fn new() -> Self {
+        Self {
+            pool: crate::classical::machine::Pool::new(),
+            vm: crate::classical::machine::Machine::new(),
+            buf_a: BytesSink::default(),
+            buf_q: BytesSink::default(),
+            emit_memo: vec![(0, E_EMPTY, 0); EMIT_MEMO_SLOTS],
+            emit_gen: 0,
         }
-        Some(sink.0)
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        let g = self.emit_gen.wrapping_add(1);
+        if g == 0 {
+            self.emit_memo.fill((0, E_EMPTY, 0));
+            self.emit_gen = 1;
+            1
+        } else {
+            self.emit_gen = g;
+            g
+        }
+    }
+}
+
+thread_local! {
+    static PROBE: std::cell::RefCell<ProbeBuf> = std::cell::RefCell::new(ProbeBuf::new());
+}
+
+/// Bounded pure normalization of two closed ⊥-free arena terms `a` and `probe`
+/// on the KN machine, returning `true` iff both normalize within `fuel` and
+/// produce identical BLC bit streams.
+fn probe_eq(fuel: u64, arena: &Arena, a: EId, probe: EId) -> bool {
+    PROBE.with(|cell| {
+        let pb = &mut *cell.borrow_mut();
+        pb.pool.clear();
+        let ga = pb.next_gen();
+        let ra = arena.emit_to_pool_memo(a, &mut pb.pool, ga, &mut pb.emit_memo);
+        pb.buf_a.0.clear();
+        if pb.vm.normalize(&pb.pool, ra, fuel, &mut pb.buf_a).is_err() {
+            REDLOOP_FUEL_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        pb.pool.clear();
+        let gq = pb.next_gen();
+        let rq = arena.emit_to_pool_memo(probe, &mut pb.pool, gq, &mut pb.emit_memo);
+        pb.buf_q.0.clear();
+        if pb.vm.normalize(&pb.pool, rq, fuel, &mut pb.buf_q).is_err() {
+            REDLOOP_FUEL_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        let eq = pb.buf_a.0 == pb.buf_q.0;
+        if pb.buf_a.0.capacity() > 65_536 {
+            pb.buf_a.0 = Vec::new();
+        }
+        if pb.buf_q.0.capacity() > 65_536 {
+            pb.buf_q.0 = Vec::new();
+        }
+        eq
     })
 }
 
-/// Self-feedback divergence certificate — the semantic generalization of
-/// BBold.lhs's `redloop`. For a self-application `A A` with
-/// `A = λx.x Q(x) R̄(x)` CLOSED and ⊥-free (the displayed application
-/// being B's left spine):
-///
-///   nf(A) = nf(Q(A))  ⇒  A A has no head normal form.
-///
-/// Equal normal forms witness Q(A) =β A. With T₀ = A, Tₙ₊₁ = Q(Tₙ),
-/// congruence gives every Tₙ =β A; B's head is the RIGID bound variable,
-/// so nf(A) necessarily has shape λx.x⋯ and every Tₙ shares that hnf
-/// (Böhm invariance). Each configuration `Tₙ Tₙ₊₁ Γ` head-normalizes its
-/// head to λx.x⋯ and re-demands Tₙ₊₁ at the head — unboundedly many head
-/// contractions, never a rigid head or unapplied λ: no hnf, no nf.
-/// Pending Γ arguments cannot interfere (normal order resolves the
-/// function spine first, and the recurrence is uniform in Γ).
-///
-/// The exact-equality rule (nf(Q(A)) == A, requiring A normal) is the
-/// special case that proves 4 of the 5 traced 32-bit loops; the
-/// β-equivalence form additionally proves the 35-bit and 36-bit
-/// residual unknowns (which reach `A A` and `(A A) A` respectively).
-/// The fifth 32-bit loop (outer function not λx.x x, never reaching a
-/// self-application of this shape) remains — hand-excluded in Tromp's
-/// tree too; nobody proves it mechanically.
-///
-/// Probes run on the pure KN machine with a fixed small budget — never
-/// re-entering this engine or the oracle — and any failure (no match,
-/// ⊥, open term, fuel out, nf mismatch) claims nothing. Telemetry:
-/// [`REDLOOP_FIRES`] counts proofs, [`REDLOOP_FUEL_REJECTS`] counts
-/// fuel-outs.
-fn redloop(run: &Run, t: &LTerm) -> bool {
-    spend_work();
-    // Self-application A A, syntactically. (A redex D A with D = λx.x x
-    // contracts to A A one step later, so this shape subsumes the D A
-    // trigger of BBold's original rule.)
-    let App(tn) = t else { return false };
-    if tn.f != tn.a {
+/// Self-feedback divergence certificate (see module docs).
+fn redloop_e(ctx: &mut EscCtx, run: &Run, t: EId) -> bool {
+    ctx.work -= 1;
+    if !t.is_node() {
         return false;
     }
-    let a: &LTerm = &tn.f;
-    let Lam(an) = a else { return false };
-    if a.mf() != 0 || a.has_bot() {
+    let tn = *ctx.arena.node(t);
+    if tn.is_lam() {
+        return false;
+    }
+    let (tf, ta) = (tn.a, tn.b);
+    if !ctx.arena.eq(tf, ta) {
+        return false;
+    }
+    let a = tf;
+    if !a.is_node() {
+        return false;
+    }
+    let an = *ctx.arena.node(a);
+    if !an.is_lam() {
+        return false;
+    }
+    let an_b = an.a;
+    if ctx.arena.mf(a) != 0 || ctx.arena.has_bot(a) {
         return false;
     }
     // Left spine of B: find the demanded application `x q`.
-    let mut s: &LTerm = &an.b;
+    let mut s = an_b;
     let q = loop {
-        match s {
-            App(sn) => {
-                if matches!(&sn.f, Var(1)) {
-                    break &sn.a;
-                }
-                s = &sn.f;
-            }
-            _ => return false,
+        if !s.is_node() {
+            return false;
         }
+        let sn = *ctx.arena.node(s);
+        if sn.is_lam() {
+            return false;
+        }
+        if sn.a == EId::var(1) {
+            break sn.b;
+        }
+        s = sn.a;
     };
     // probe = q[A/x]; closed since free(q) ⊆ {x} and A is closed.
-    let probe = beta(q, a);
-    if probe.mf() != 0 {
+    let probe = beta_e(ctx, q, a);
+    if ctx.arena.mf(probe) != 0 {
         return false;
     }
-    // Fire iff nf(A) and nf(Q(A)) both exist and coincide — equal normal
-    // forms witness Q(A) =β A, which is all the recurrence needs.
-    let (Some(na), Some(nq)) = (
-        probe_nf(run.probe_fuel, a),
-        probe_nf(run.probe_fuel, &probe),
-    ) else {
-        return false;
-    };
-    if na == nq {
+    if probe_eq(run.probe_fuel, &ctx.arena, a, probe) {
         REDLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     } else {
@@ -736,104 +1398,102 @@ fn redloop(run: &Run, t: &LTerm) -> bool {
     }
 }
 
-// `LTerm::hash` writes one already-avalanched cached u64. Feeding that value
-// through SipHash again only spends cycles; this hasher preserves the cached
-// value as the bucket hash. History iteration order is never observed.
-#[derive(Default)]
-struct CachedHashHasher(u64);
-
-impl std::hash::Hasher for CachedHashHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = mix(self.0 ^ u64::from(byte));
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
-
-type CachedHashBuild = std::hash::BuildHasherDefault<CachedHashHasher>;
-
-// Persistent set with O(1) clone — the same structural sharing BB.lhs gets
-// from Data.Set; a std HashSet clone at every history fork is quadratic on
-// long escalation runs. Keys hash O(1) via the cached structural hash.
-type Hist = im_rc::HashSet<LTerm, CachedHashBuild>;
-
 /// `spine`: this call is still the root term's own head-reduction
 /// demand — carried through head descents and β-contracta, dropped on
 /// argument descents and under lambdas (both mean the root reached a
-/// whnf first). Only controls the `head_chain` payload of a Diverge;
-/// verdicts, the evaluation order of the divergence checks, and every
-/// meter charge are bit-identical to the unparameterized engine.
-fn bb_nf(
+/// whnf first).
+#[allow(clippy::too_many_arguments)]
+fn bb_nf_e(
+    ctx: &mut EscCtx,
     run: &Run,
     weak: bool,
     f: u32,
-    seen: &Hist,
+    hist_idx: usize,
     cap: &mut i64,
-    t: &LTerm,
+    t: EId,
     spine: bool,
-) -> Result<LTerm, NoNf> {
-    match t {
-        App(tn) => {
-            if work_exhausted() {
-                return Err(NoNf::Unknown(Why::WorkMeter));
+) -> Result<EId, NoNf> {
+    if !t.is_node() {
+        return Ok(t);
+    }
+    let tn = *ctx.arena.node(t);
+    if !tn.is_lam() {
+        let (tn_f, tn_a) = (tn.a, tn.b);
+        if ctx.work < 0 {
+            return Err(NoNf::Unknown(Why::WorkMeter));
+        }
+        let sub_hist = if weak {
+            hist_idx
+        } else {
+            let next = hist_idx + 1;
+            if ctx.hists.len() <= next {
+                ctx.hists.push(FlatHist::new());
             }
-            let empty;
-            let sub_seen = if weak {
-                seen
-            } else {
-                empty = Hist::default();
-                &empty
-            };
-            let a = bb_nf(run, true, f, sub_seen, cap, &tn.f, spine)?;
-            let b = simplify(&tn.a);
-            let ab = app(a.clone(), b.clone());
-            let r = bot_free(0, &ab);
-            let App(rn) = &r else { unreachable!() };
-            *cap -= r.bit_size() as i64;
-            if *cap < 0 {
-                return Err(NoNf::Unknown(Why::Capacity));
-            }
-            // Split only to attribute the fire: the oracle proves no-nf
-            // of the current state (whnf still possible), while a
-            // history reoccurrence or redloop proves the head chain
-            // itself cycles or self-feeds — no whnf. Short-circuit
-            // order among the three checks is exactly the original.
-            if run.oracle && no_nf(f, &ab) {
-                return Err(NoNf::Diverge { head_chain: false });
-            }
-            if seen.contains(&rn.f) || redloop(run, &ab) {
-                return Err(NoNf::Diverge { head_chain: spine });
-            }
-            match &a {
-                Lam(an) => {
-                    if seen.contains(&r) {
-                        return Err(NoNf::Diverge { head_chain: spine });
-                    }
-                    let mut seen2 = seen.clone();
-                    seen2.insert(r);
-                    bb_nf(run, weak, f, &seen2, cap, &beta(&an.b, &b), spine)
+            debug_assert!(ctx.hists[next].is_empty());
+            next
+        };
+        let a = bb_nf_e(ctx, run, true, f, sub_hist, cap, tn_f, spine)?;
+        let b = simplify_e(ctx, tn_a);
+        let ab = ctx.app_reuse(t, tn_f, tn_a, a, b);
+        let r = bot_free_e(ctx, 0, ab);
+        let rn = *ctx.arena.node(r);
+        debug_assert!(!rn.is_lam());
+        let rn_f = rn.a;
+        *cap -= ctx.arena.bit_size(r) as i64;
+        if *cap < 0 {
+            return Err(NoNf::Unknown(Why::Capacity));
+        }
+        if run.oracle && no_nf_work(f, (&ctx.arena, ab), &mut ctx.work) {
+            return Err(NoNf::Diverge { head_chain: false });
+        }
+        if ctx.hists[hist_idx].contains(&ctx.arena, rn_f) || redloop_e(ctx, run, ab) {
+            return Err(NoNf::Diverge { head_chain: spine });
+        }
+        if a.is_node() {
+            let an = *ctx.arena.node(a);
+            if an.is_lam() {
+                if !ctx.hists[hist_idx].insert(&ctx.arena, r) {
+                    return Err(NoNf::Diverge { head_chain: spine });
                 }
-                _ if weak => Ok(ab),
-                _ => {
-                    let mut seen2 = seen.clone();
-                    seen2.insert(r);
-                    let a2 = bb_nf(run, false, f, &seen2, cap, &a, false)?;
-                    let b2 = bb_nf(run, false, f, &seen2, cap, &b, false)?;
-                    Ok(app(a2, b2))
+                let contracted = beta_e(ctx, an.a, b);
+                let res = bb_nf_e(ctx, run, weak, f, hist_idx, cap, contracted, spine);
+                if res.is_ok() {
+                    ctx.hists[hist_idx].remove(&ctx.arena, r);
                 }
+                return res;
             }
         }
-        Lam(x) if !weak => Ok(lam(bb_nf(run, weak, f + 1, seen, cap, &x.b, false)?)),
-        _ => Ok(t.clone()),
+        if weak {
+            Ok(ab)
+        } else {
+            let inserted = ctx.hists[hist_idx].insert(&ctx.arena, r);
+            let res = (|| {
+                let a2 = bb_nf_e(ctx, run, false, f, hist_idx, cap, a, false)?;
+                let b2 = bb_nf_e(ctx, run, false, f, hist_idx, cap, b, false)?;
+                Ok(ctx.app_reuse(ab, a, b, a2, b2))
+            })();
+            if inserted && res.is_ok() {
+                ctx.hists[hist_idx].remove(&ctx.arena, r);
+            }
+            res
+        }
+    } else if !weak {
+        let b2 = bb_nf_e(ctx, run, weak, f + 1, hist_idx, cap, tn.a, false)?;
+        Ok(ctx.lam_reuse(t, tn.a, b2))
+    } else {
+        Ok(t)
     }
+}
+
+fn nf0_e(ctx: &mut EscCtx, run: &Run, cap: &mut i64, t: EId, root: bool) -> Result<EId, NoNf> {
+    if t.is_node() {
+        let tn = *ctx.arena.node(t);
+        if tn.is_lam() {
+            let b2 = nf0_e(ctx, run, cap, tn.a, false)?;
+            return Ok(ctx.lam_reuse(t, tn.a, b2));
+        }
+    }
+    bb_nf_e(ctx, run, false, 0, 0, cap, t, root)
 }
 
 /// BB.lhs `normalForm`: peel leading lambdas (they are never applied, so
@@ -844,18 +1504,73 @@ fn run_nf(oracle: bool, cfg: EngineCfg, cap_bits: i64, t: &LTerm) -> Result<LTer
         probe_fuel: cfg.probe_fuel,
     };
     let mut cap = cap_bits;
-    // `root` survives only while no λ has been peeled: a λ-rooted term
-    // has a whnf by construction, so spine facts under the binder are
-    // about the body, not the term.
-    fn nf0(run: &Run, cap: &mut i64, t: &LTerm, root: bool) -> Result<LTerm, NoNf> {
-        match t {
-            Lam(x) => Ok(lam(nf0(run, cap, &x.b, false)?)),
-            _ => bb_nf(run, false, 0, &Hist::default(), cap, t, root),
+    let mut guard = EscGuard::take(cap_bits.saturating_mul(cfg.work_mult));
+    let ctx = guard.get_mut();
+    let root = ctx.arena.import_lterm(t);
+    let nf = nf0_e(ctx, &run, &mut cap, root, true)?;
+    Ok(ctx.arena.export_lterm(nf))
+}
+
+/// Compact `Send` token stream for emitting an arena normal form into any
+/// [`Sink`](crate::classical::machine::Sink) without holding `Rc` [`LTerm`]s.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NfOp {
+    Lam,
+    App,
+    Var(u32),
+}
+
+pub(crate) fn replay_nf_ops<S: crate::classical::machine::Sink>(ops: &[NfOp], sink: &mut S) {
+    for &op in ops {
+        match op {
+            NfOp::Lam => sink.lam(),
+            NfOp::App => sink.app(),
+            NfOp::Var(n) => sink.var(n),
         }
     }
-    // Restores on the way out, panic included.
-    let _work = Restore::set(&WORK, cap_bits.saturating_mul(cfg.work_mult));
-    nf0(&run, &mut cap, t, true)
+}
+
+impl Arena {
+    fn emit_ops(&self, id: EId, out: &mut Vec<NfOp>) {
+        if id.is_var() {
+            out.push(NfOp::Var(id.var_idx()));
+            return;
+        }
+        debug_assert!(id.is_node(), "emit_ops on ⊥");
+        let n = self.node(id);
+        if n.is_lam() {
+            out.push(NfOp::Lam);
+            self.emit_ops(n.a, out);
+        } else {
+            out.push(NfOp::App);
+            self.emit_ops(n.a, out);
+            self.emit_ops(n.b, out);
+        }
+    }
+}
+
+/// Direct [`Pool`](crate::classical::machine::Pool) entry point for the
+/// ladder: imports straight into the thread-local escalation arena without
+/// constructing any `Rc` [`LTerm`] nodes, returning a `Send` token stream
+/// on `Ok`.
+pub(crate) fn normal_form_pool_ops(
+    cfg: EngineCfg,
+    cap_bits: i64,
+    pool: &crate::classical::machine::Pool,
+    root: u32,
+) -> Result<Vec<NfOp>, NoNf> {
+    let run = Run {
+        oracle: true,
+        probe_fuel: cfg.probe_fuel,
+    };
+    let mut cap = cap_bits;
+    let mut guard = EscGuard::take(cap_bits.saturating_mul(cfg.work_mult));
+    let ctx = guard.get_mut();
+    let eid = ctx.arena.import_pool(pool, root);
+    let nf = nf0_e(ctx, &run, &mut cap, eid, true)?;
+    let mut ops = Vec::new();
+    ctx.arena.emit_ops(nf, &mut ops);
+    Ok(ops)
 }
 
 /// The escalation engine at an explicit configuration — the entry point

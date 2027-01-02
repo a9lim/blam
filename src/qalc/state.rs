@@ -269,7 +269,7 @@ pub enum NfTerminal {
     },
     Error {
         kind: ErrorKind,
-        garbage: ErrorGarbage,
+        garbage: Box<ErrorGarbage>,
     },
 }
 

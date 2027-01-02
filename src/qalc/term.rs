@@ -183,20 +183,28 @@ pub fn level(path: &[Dir]) -> usize {
     path.iter().filter(|d| **d == Dir::A).count()
 }
 
-/// Absolute path of the lambda binding the variable at `occ` — the typed
-/// `lam_iam.binder_path`. `None` when `occ` is not a bound `Var`
-/// occurrence of the closed term.
-pub fn binder_path(term: &Term, occ: &[Dir]) -> Option<Path> {
-    // One walk down `occ`, recording where it enters a lambda body; the
-    // binder of `Var(i)` is the i-th such entry counted from the
-    // occurrence. (On a path that stays in the term, every `b` step enters
-    // a lambda, which is the reference's per-prefix check.)
+/// Length of the prefix of `occ` naming the lambda binding the variable at
+/// `occ`, without allocating a `Path` or heap `bodies` vector on paths of
+/// depth ≤ 64.
+pub(crate) fn binder_prefix_len(term: &Term, occ: &[Dir]) -> Option<usize> {
     let mut node = term;
-    let mut bodies: Vec<usize> = Vec::new();
+    let mut stack = [0usize; 64];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<usize>> = None;
     for (depth, &d) in occ.iter().enumerate() {
         node = match (d, node) {
             (Dir::B, Term::Lam(body)) => {
-                bodies.push(depth);
+                if let Some(ref mut v) = overflow {
+                    v.push(depth);
+                } else if len < stack.len() {
+                    stack[len] = depth;
+                    len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(occ.len());
+                    v.extend_from_slice(&stack);
+                    v.push(depth);
+                    overflow = Some(v);
+                }
                 body
             }
             (Dir::F, Term::App(function, _)) => function,
@@ -208,10 +216,25 @@ pub fn binder_path(term: &Term, occ: &[Dir]) -> Option<Path> {
         return None;
     };
     let i = usize::try_from(*i).ok()?;
-    if i == 0 || i > bodies.len() {
-        return None;
+    if let Some(v) = overflow {
+        if i == 0 || i > v.len() {
+            return None;
+        }
+        Some(v[v.len() - i])
+    } else {
+        if i == 0 || i > len {
+            return None;
+        }
+        Some(stack[len - i])
     }
-    Some(occ[..bodies[bodies.len() - i]].to_vec())
+}
+
+/// Absolute path of the lambda binding the variable at `occ` — the typed
+/// `lam_iam.binder_path`. `None` when `occ` is not a bound `Var`
+/// occurrence of the closed term.
+pub fn binder_path(term: &Term, occ: &[Dir]) -> Option<Path> {
+    let prefix = binder_prefix_len(term, occ)?;
+    Some(occ[..prefix].to_vec())
 }
 
 #[cfg(test)]

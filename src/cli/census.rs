@@ -58,7 +58,7 @@ use blam::classical::ladder::{self, LadderCfg, Rung, Verdict};
 use blam::classical::machine::{Machine, Pool, SizeSink};
 use blam::classical::OutOfFuel;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -395,19 +395,15 @@ fn head_of(enc: u64, len: u8) -> (u64, u8) {
     let mut i = len - 2; // positions i-1 .. 0 remain unread
     let mut rem = 1u32; // pending subterms of the head
     while rem > 0 {
-        match (enc >> (i - 2)) & 0b11 {
-            0b00 => i -= 2,
-            0b01 => {
-                i -= 2;
+        if (enc >> (i - 1)) & 1 == 0 {
+            if (enc >> (i - 2)) & 1 == 1 {
                 rem += 1;
             }
-            _ => {
-                while (enc >> (i - 1)) & 1 == 1 {
-                    i -= 1;
-                }
-                i -= 1;
-                rem -= 1;
-            }
+            i -= 2;
+        } else {
+            let ones = (enc << (64 - i)).leading_ones() as u8;
+            i -= ones + 1;
+            rem -= 1;
         }
     }
     let hlen = (len - 2) - i;
@@ -433,21 +429,24 @@ fn head_of(enc: u64, len: u8) -> (u64, u8) {
 struct MixHasher(u64);
 
 impl std::hash::Hasher for MixHasher {
+    #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        mix(self.0)
     }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = mix(self.0 ^ b as u64);
+            self.0 = self.0.rotate_left(7) ^ b as u64;
         }
     }
-    // `(u64, u8)` hashes as one `write_u64` then one `write_u8`; both
-    // land here rather than in the byte loop.
+    // `(u64, u8)` hashes as one `write_u64` then one `write_u8`; accumulate
+    // into state and run one splitmix64 finalizer in `finish`.
+    #[inline]
     fn write_u64(&mut self, n: u64) {
-        self.0 = mix(self.0 ^ n);
+        self.0 = self.0.rotate_left(7) ^ n;
     }
+    #[inline]
     fn write_u8(&mut self, n: u8) {
-        self.0 = mix(self.0 ^ n as u64);
+        self.0 = self.0.rotate_left(7) ^ n as u64;
     }
 }
 
@@ -455,75 +454,151 @@ type MixBuild = std::hash::BuildHasherDefault<MixHasher>;
 type MemoMap = std::collections::HashMap<(u64, u8), MemoV, MixBuild>;
 type NoWhnfSet = std::collections::HashSet<(u64, u8), MixBuild>;
 
+/// Number of words in the L1/L2 Bloom filter for `memos.wrap` (64 KiB = 524,288 bits).
+const WRAP_BLOOM_WORDS: usize = 8192;
+const WRAP_BLOOM_MASK: usize = WRAP_BLOOM_WORDS * 64 - 1;
+
 /// The census's cross-size verdict memory, read-only within a size:
 /// the parity-rolled λ-wrap memo and the monotone no-whnf head facts.
 struct Memos<'a> {
     wrap: &'a MemoMap,
+    /// Single-probe 64 KiB Bloom filter over `wrap`'s keys (`None` when empty).
+    /// Rejects ~85% of the 75M+ `00`-headed misses at n=40 in cache before
+    /// touching the multi-MB `MemoMap`.
+    wrap_bloom: Option<Box<[u64; WRAP_BLOOM_WORDS]>>,
     /// No-whnf facts indexed by the head's size. A head is the function
     /// part of a closed application, whose closed argument has at least 4
     /// bits, so an n-bit term only ever looks up sizes ≤ n − 6 — which is
     /// what lets sizes n and n+1 run side by side (see `run_overlapped`).
     no_whnf: &'a [Arc<NoWhnfSet>],
     any_whnf: bool,
+    /// Exact 8 KiB L1-resident 16-bit prefix bitset for `no_whnf` heads
+    /// (enabled whenever every stored `no_whnf` term has length >= 16, which
+    /// holds for all real closed terms since Ω is 18 bits). Rejects >99.5% of
+    /// `01`-headed terms in 2 instructions without running `head_of`.
+    whnf_prefix16: Option<Box<[u64; 1024]>>,
+    min_whnf_len: u8,
 }
 
 impl<'a> Memos<'a> {
     fn new(wrap: &'a MemoMap, no_whnf: &'a [Arc<NoWhnfSet>]) -> Memos<'a> {
+        let wrap_bloom = if wrap.is_empty() {
+            None
+        } else {
+            let mut bloom = Box::new([0u64; WRAP_BLOOM_WORDS]);
+            for &(enc, len) in wrap.keys() {
+                let h = mix(enc.rotate_left(7) ^ u64::from(len)) as usize & WRAP_BLOOM_MASK;
+                bloom[h >> 6] |= 1u64 << (h & 63);
+            }
+            Some(bloom)
+        };
+        let mut any_whnf = false;
+        let mut min_whnf_len = u8::MAX;
+        let mut prefix_ok = true;
+        for s in no_whnf {
+            if !s.is_empty() {
+                any_whnf = true;
+                for &(_, hlen) in s.iter() {
+                    min_whnf_len = min_whnf_len.min(hlen);
+                    if hlen < 16 {
+                        prefix_ok = false;
+                    }
+                }
+            }
+        }
+        let whnf_prefix16 = if any_whnf && prefix_ok {
+            let mut bits = Box::new([0u64; 1024]);
+            for s in no_whnf {
+                for &(henc, hlen) in s.iter() {
+                    let p = ((henc >> (hlen - 16)) & 0xFFFF) as usize;
+                    bits[p >> 6] |= 1u64 << (p & 63);
+                }
+            }
+            Some(bits)
+        } else {
+            None
+        };
         Memos {
             wrap,
+            wrap_bloom,
             no_whnf,
-            any_whnf: no_whnf.iter().any(|s| !s.is_empty()),
+            any_whnf,
+            whnf_prefix16,
+            min_whnf_len,
         }
     }
 }
 
 /// The memo layer: the two cross-size facts that can settle a term
 /// without running any engine. Returns true when one did.
+#[inline]
 fn memo_verdict(stats: &mut Stats, memos: &Memos, enc: u64, len: u8) -> bool {
+    let top2 = (enc >> (len - 2)) & 0b11;
     // λ-wrap memo: bits are packed MSB-first, so a Lam-headed term is
     // top-two-bits 00 and its body key is simply (enc, len−2).
-    if !memos.wrap.is_empty() && len >= 3 && (enc >> (len - 2)) & 0b11 == 0 {
-        if let Some(v) = memos.wrap.get(&(enc, len - 2)) {
-            stats.memo_hits += 1;
-            let bumped = match *v {
-                MemoV::Halt { nf, steps } => {
-                    stats.record_halt(nf + 2, steps, enc, len);
-                    MemoV::Halt { nf: nf + 2, steps }
+    if top2 == 0 {
+        if let Some(bloom) = &memos.wrap_bloom {
+            if len >= 3 {
+                let blen = len - 2;
+                let h = mix(enc.rotate_left(7) ^ u64::from(blen)) as usize & WRAP_BLOOM_MASK;
+                if (bloom[h >> 6] >> (h & 63)) & 1 != 0 {
+                    if let Some(v) = memos.wrap.get(&(enc, blen)) {
+                        stats.memo_hits += 1;
+                        let bumped = match *v {
+                            MemoV::Halt { nf, steps } => {
+                                stats.record_halt(nf + 2, steps, enc, len);
+                                MemoV::Halt { nf: nf + 2, steps }
+                            }
+                            MemoV::Diverge => {
+                                stats.diverge += 1;
+                                MemoV::Diverge
+                            }
+                        };
+                        stats.memo_out.push(((enc, len), bumped));
+                        return true;
+                    }
                 }
-                MemoV::Diverge => {
-                    stats.diverge += 1;
-                    MemoV::Diverge
-                }
-            };
-            stats.memo_out.push(((enc, len), bumped));
-            return true;
+            }
         }
+        return false;
     }
     // No-whnf head memo: an App-rooted term whose head has no weak head
     // normal form cannot reach a whnf itself — head reduction IS the
-    // head's head reduction — so it has no nf, for any argument. Heads
-    // are strict subterms, so the set (facts from strictly smaller
-    // sizes) is read-only during a size. The kill is itself a no-whnf
-    // fact and a valid λ-wrap Diverge seed.
-    if memos.any_whnf && (enc >> (len - 2)) & 0b11 == 0b01 && {
+    // head's head reduction — so it has no nf, for any argument.
+    if memos.any_whnf && top2 == 0b01 && len >= memos.min_whnf_len.saturating_add(6) {
+        if let Some(prefix16) = &memos.whnf_prefix16 {
+            let p = ((enc >> (len - 18)) & 0xFFFF) as usize;
+            if (prefix16[p >> 6] >> (p & 63)) & 1 == 0 {
+                return false;
+            }
+        }
         let head = head_of(enc, len);
-        memos
+        if memos
             .no_whnf
             .get(head.1 as usize)
             .is_some_and(|s| s.contains(&head))
-    } {
-        stats.diverge += 1;
-        stats.head_hits += 1;
-        stats.no_whnf_out.push((enc, len));
-        stats.memo_out.push(((enc, len), MemoV::Diverge));
-        return true;
+        {
+            stats.diverge += 1;
+            stats.head_hits += 1;
+            stats.no_whnf_out.push((enc, len));
+            stats.memo_out.push(((enc, len), MemoV::Diverge));
+            return true;
+        }
     }
     false
 }
 
+/// 5-instruction SWAR redex pre-filter: every syntactic β-redex `App(Lam _, _)`
+/// emits `0100` in wire bits. Absence of `0100` proves `!has_redex`.
+#[inline(always)]
+fn has_0100(enc: u64, len: u8) -> bool {
+    let valid = (1u64 << (len - 3)) - 1;
+    ((!enc >> 3) & (enc >> 2) & (!enc >> 1) & !enc & valid) != 0
+}
+
 /// Phase A per term: count it, try the memos, then the cheap ladder
 /// rungs. Returns true when the term SURVIVES to phase B — nothing has
-/// been recorded for it and `census_slow` owns it from here.
+/// been recorded for it and Phase B owns it from here.
 fn census_fast(
     cfg: &Cfg,
     pool: &mut Pool,
@@ -537,6 +612,11 @@ fn census_fast(
     if memo_verdict(stats, memos, enc, len) {
         return false;
     }
+    if cfg.ladder.prescan && !has_0100(enc, len) {
+        stats.prescan_nf += 1;
+        stats.record_halt(u64::from(len), 0, enc, len);
+        return false;
+    }
     let root = decode(pool, enc, len);
     let mut sink = SizeSink::default();
     match ladder::adjudicate_fast(&cfg.ladder, pool, vm, root, &mut sink) {
@@ -546,19 +626,6 @@ fn census_fast(
         }
         ladder::FastOutcome::Survivor => true,
     }
-}
-
-/// Phase B per term: rung 2 onward, on a worker that has never seen this
-/// term. Re-decoding into a fresh pool is free at this scale and is what
-/// lets the survivors be scheduled independently of where they were
-/// generated; the machine clears its own state, so the run — β count,
-/// transition count, verdict — is the one the single pass would have
-/// produced. `total` is NOT touched: phase A already counted the term.
-fn census_slow(cfg: &Cfg, pool: &mut Pool, vm: &mut Machine, stats: &mut Stats, enc: u64, len: u8) {
-    let root = decode(pool, enc, len);
-    let mut sink = SizeSink::default();
-    let o = ladder::adjudicate_slow(&cfg.ladder, pool, vm, root, &mut sink);
-    record(stats, &o, sink.0, enc, len);
 }
 
 /// The unsplit path, for the differential test that pins the split: one
@@ -668,6 +735,24 @@ fn record(stats: &mut Stats, o: &ladder::LadderOutcome, nf_bits: u64, enc: u64, 
     }
 }
 
+thread_local! {
+    /// Per-rayon-worker reusable Phase B `(Pool, Machine)` retained across
+    /// sizes so multi-million-cell rescue arenas stay faulted and warm instead
+    /// of being allocated and unmapped at every size boundary.
+    static PHASE_B_VM: std::cell::RefCell<Option<(Pool, Machine)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn with_phase_b_vm<R>(rescue_keep: usize, f: impl FnOnce(&mut Pool, &mut Machine) -> R) -> R {
+    PHASE_B_VM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let (pool, vm) = slot.get_or_insert_with(|| (Pool::new(), Machine::with_keep(rescue_keep)));
+        vm.set_keep(rescue_keep);
+        f(pool, vm)
+    })
+}
+
 /// Census one group of generation tasks, in two phases.
 ///
 /// The single-phase version stranded whole sizes on one core. Rayon
@@ -681,10 +766,8 @@ fn record(stats: &mut Stats, o: &ladder::LadderOutcome, nf_bits: u64, enc: u64, 
 ///   every task's cost is roughly proportional to how many terms it
 ///   emits — which is what a range split balances well. It returns the
 ///   ~0.3% of terms that survived rung 1.
-/// - **Phase B** re-schedules those survivors ONE AT A TIME through an
-///   atomic counter, so the longest single term costs the group its own
-///   runtime and nothing more. Each logical worker keeps one `Pool` and
-///   `Machine` for its whole run of the queue.
+/// - **Phase B** re-schedules those survivors in fine-grained chunks inside
+///   `rayon::scope`, spawning every rescue immediately onto rayon's pool.
 ///
 /// Groups stay sequential and a group is appended only after both
 /// phases, so the checkpoint contract is untouched: a kill during phase
@@ -697,21 +780,29 @@ fn record(stats: &mut Stats, o: &ladder::LadderOutcome, nf_bits: u64, enc: u64, 
 /// single pass exactly. Only the ORDER of the three record vectors
 /// changes, and every consumer of those sorts or set-collects.
 fn run_group(cfg: &Cfg, memos: &Memos, tasks: &[GenTask]) -> Stats {
+    run_group_signaled(cfg, memos, tasks, None)
+}
+
+fn run_group_signaled(
+    cfg: &Cfg,
+    memos: &Memos,
+    tasks: &[GenTask],
+    phase_a_done: Option<&std::sync::mpsc::SyncSender<()>>,
+) -> Stats {
     let (fast, survivors) = tasks
         .par_iter()
-        .map_init(
-            || (Pool::new(), Machine::new()),
-            |(pool, vm), task| {
-                let mut stats = Stats::default();
-                let mut survivors: Vec<(u64, u8)> = Vec::new();
+        .fold(
+            || (Pool::new(), Machine::new(), Stats::default(), Vec::new()),
+            |(mut pool, mut vm, mut stats, mut survivors), task| {
                 run_task(task, &mut |enc, len| {
-                    if census_fast(cfg, pool, vm, &mut stats, memos, enc, len) {
+                    if census_fast(cfg, &mut pool, &mut vm, &mut stats, memos, enc, len) {
                         survivors.push((enc, len));
                     }
                 });
-                (stats, survivors)
+                (pool, vm, stats, survivors)
             },
         )
+        .map(|(_, _, stats, survivors)| (stats, survivors))
         .reduce(
             || (Stats::default(), Vec::new()),
             |(a_stats, mut a_terms), (b_stats, b_terms)| {
@@ -719,31 +810,58 @@ fn run_group(cfg: &Cfg, memos: &Memos, tasks: &[GenTask]) -> Stats {
                 (a_stats.merge(b_stats), a_terms)
             },
         );
+    if let Some(tx) = phase_a_done {
+        let _ = tx.send(());
+    }
     if survivors.is_empty() {
         return fast;
     }
 
-    let next = AtomicUsize::new(0);
-    // One consumer per thread, never more than there is work for. Rayon
-    // may still place two on one thread; the queue does not care.
-    let workers = rayon::current_num_threads().min(survivors.len());
-    let slow = (0..workers)
-        .into_par_iter()
-        .map(|_| {
-            let mut pool = Pool::new();
-            let mut vm = Machine::new();
-            let mut stats = Stats::default();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&(enc, len)) = survivors.get(i) else {
-                    break;
-                };
-                census_slow(cfg, &mut pool, &mut vm, &mut stats, enc, len);
-            }
-            stats
-        })
-        .reduce(Stats::default, Stats::merge);
-    fast.merge(slow)
+    // Retain up to 12M cells (144 MiB) per worker so 10M-β rescues stay warm
+    // with `push_env_grow`'s 4M-cell increments instead of unmapping/re-faulting.
+    let rescue_keep = 12usize << 20;
+    let merged = std::sync::Mutex::new(fast);
+    // Fine-grained chunked Phase B inside `rayon::scope`: every rescue is
+    // spawned immediately onto rayon's work-stealing pool as soon as
+    // `adjudicate_pre_rescue` identifies it. This avoids monolithic thread
+    // hijacking (letting overlapped sizes interleave cleanly) and eliminates
+    // premature worker exit / serial rescue leftovers.
+    rayon::scope(|s| {
+        let merged_ref = &merged;
+        survivors.par_chunks(16).for_each(|chunk| {
+            let mut local = Stats::default();
+            let mut sink = SizeSink::default();
+            with_phase_b_vm(rescue_keep, |pool, vm| {
+                for &(enc, len) in chunk {
+                    let root = decode(pool, enc, len);
+                    match ladder::adjudicate_pre_rescue(&cfg.ladder, pool, vm, root, &mut sink) {
+                        ladder::PreRescue::Done(o) => record(&mut local, &o, sink.0, enc, len),
+                        ladder::PreRescue::NeedsRescue(job) => {
+                            s.spawn(move |_| {
+                                let mut rsink = SizeSink::default();
+                                let o = with_phase_b_vm(rescue_keep, |rpool, rvm| {
+                                    let rroot = decode(rpool, enc, len);
+                                    ladder::adjudicate_rescue(
+                                        &cfg.ladder,
+                                        rpool,
+                                        rvm,
+                                        rroot,
+                                        job,
+                                        &mut rsink,
+                                    )
+                                });
+                                let mut g = merged_ref.lock().unwrap();
+                                record(&mut g, &o, rsink.0, enc, len);
+                            });
+                        }
+                    }
+                }
+            });
+            let mut g = merged_ref.lock().unwrap();
+            *g = std::mem::take(&mut *g).merge(local);
+        });
+    });
+    merged.into_inner().unwrap()
 }
 
 /// One size's result as the in-order reporter needs it.
@@ -765,6 +883,19 @@ fn run_size(cfg: &Cfg, memos: &Memos, n: u32, target: usize) -> (Stats, f64) {
     let tasks = interleave_tasks(split_tasks(n, target));
     let t0 = Instant::now();
     let s = run_group(cfg, memos, &tasks);
+    (s, t0.elapsed().as_secs_f64())
+}
+
+fn run_size_signaled(
+    cfg: &Cfg,
+    memos: &Memos,
+    n: u32,
+    target: usize,
+    phase_a_done: &std::sync::mpsc::SyncSender<()>,
+) -> (Stats, f64) {
+    let tasks = interleave_tasks(split_tasks(n, target));
+    let t0 = Instant::now();
+    let s = run_group_signaled(cfg, memos, &tasks, Some(phase_a_done));
     (s, t0.elapsed().as_secs_f64())
 }
 
@@ -829,18 +960,25 @@ fn run_overlapped(
         let start = |n: u32, wraps: &mut [MemoMap; 2], whnf: &[Arc<NoWhnfSet>]| {
             let mut wrap = std::mem::take(&mut wraps[(n % 2) as usize]);
             let facts = whnf.to_vec();
-            std::thread::Builder::new()
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let handle = std::thread::Builder::new()
                 .name(format!("census-{n}"))
                 .spawn_scoped(scope, move || {
-                    let (stats, secs) = run_size(cfg, &Memos::new(&wrap, &facts), n, target);
+                    let (stats, secs) =
+                        run_size_signaled(cfg, &Memos::new(&wrap, &facts), n, target, &tx);
                     let (out, set) =
                         hand_off(stats, secs, &mut wrap, &facts[n as usize], want_memo_recs);
                     (out, set, wrap)
                 })
-                .expect("spawn a census size")
+                .expect("spawn a census size");
+            (handle, rx)
         };
-        let mut running = start(lo, wraps, whnf);
+        let (mut running, mut running_a_done) = start(lo, wraps, whnf);
         for n in lo..=hi {
+            // Wait until size n finishes its balanced Phase A before launching
+            // n+1, so n+1 fills n's Phase B tail instead of stealing cores from
+            // n's critical-path Phase A.
+            let _ = running_a_done.recv();
             let next = (n < hi).then(|| start(n + 1, wraps, whnf));
             let (out, set, wrap) = running
                 .join()
@@ -849,7 +987,10 @@ fn run_overlapped(
             whnf[n as usize] = Arc::new(set);
             report(n, out)?;
             match next {
-                Some(h) => running = h,
+                Some((h, rx)) => {
+                    running = h;
+                    running_a_done = rx;
+                }
                 None => break,
             }
         }

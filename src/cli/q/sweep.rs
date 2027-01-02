@@ -58,38 +58,56 @@ fn run_and_summarize_inner<const DETAILS: bool>(
     prog: &QProgram,
     budget: &Budget,
     leaves: &mut Vec<Leaf>,
+    try_prefix: bool,
 ) -> Summary {
     leaves.clear();
-    m.run_into_with(pool, prog, budget, leaves);
+    m.run_into_with_checked(pool, prog, budget, leaves, try_prefix);
 
     let mut max_steps = 0u64;
-    let mut total_mass = Some(Dw::ZERO);
     #[cfg(any(test, feature = "lab"))]
     let mut halt_mass = DETAILS.then_some(Dw::ZERO);
     #[cfg(any(test, feature = "lab"))]
     let mut resolved = DETAILS;
-    for leaf in leaves.iter() {
-        max_steps = max_steps.max(leaf.steps);
-        total_mass = total_mass.and_then(|s| leaf.mass.and_then(|x| s.add(x)));
+    let total_mass = if leaves.len() == 1 {
+        let leaf = &leaves[0];
+        max_steps = leaf.steps;
         #[cfg(any(test, feature = "lab"))]
         if DETAILS {
             match leaf.fate {
-                Fate::Halt(_) => {
-                    halt_mass = halt_mass.and_then(|s| leaf.mass.and_then(|x| s.add(x)))
-                }
+                Fate::Halt(_) => halt_mass = leaf.mass,
                 Fate::Err(_) => {}
                 Fate::Unknown | Fate::Capacity(_) => resolved = false,
             }
         }
-    }
+        leaf.mass
+    } else {
+        let mut tm = Some(Dw::ZERO);
+        for leaf in leaves.iter() {
+            max_steps = max_steps.max(leaf.steps);
+            tm = tm.and_then(|s| leaf.mass.and_then(|x| s.add(x)));
+            #[cfg(any(test, feature = "lab"))]
+            if DETAILS {
+                match leaf.fate {
+                    Fate::Halt(_) => {
+                        halt_mass = halt_mass.and_then(|s| leaf.mass.and_then(|x| s.add(x)))
+                    }
+                    Fate::Err(_) => {}
+                    Fate::Unknown | Fate::Capacity(_) => resolved = false,
+                }
+            }
+        }
+        tm
+    };
     if let Some(s) = total_mass {
-        assert_eq!(
-            s.reduce(),
-            Dw::ONE,
-            "mass conservation violated at program ({:#x},{})",
-            prog.enc(),
-            prog.len_bits()
-        );
+        if s != Dw::ONE {
+            assert_eq!(
+                s.reduce(),
+                Dw::ONE,
+                "mass conservation violated at program ({:#x},{})",
+                prog.enc(),
+                prog.len_bits()
+            );
+        }
     }
     Summary {
         max_steps,
@@ -113,7 +131,20 @@ pub fn run_and_check(
     budget: &Budget,
     leaves: &mut Vec<Leaf>,
 ) -> u64 {
-    run_and_summarize_inner::<false>(m, pool, prog, budget, leaves).max_steps
+    run_and_summarize_inner::<false>(m, pool, prog, budget, leaves, true).max_steps
+}
+
+/// Like [`run_and_check`], letting callers that already pruned via
+/// [`blam::quantum::machine::check_prefix`] skip the duplicate prefix check.
+pub fn run_and_check_opts(
+    m: &mut Machine,
+    pool: &mut Pool,
+    prog: &QProgram,
+    budget: &Budget,
+    leaves: &mut Vec<Leaf>,
+    try_prefix: bool,
+) -> u64 {
+    run_and_summarize_inner::<false>(m, pool, prog, budget, leaves, try_prefix).max_steps
 }
 
 /// Detailed spelling for the lab-gated dyadicity sweeps and their tests.
@@ -125,7 +156,7 @@ pub fn run_and_summarize(
     budget: &Budget,
     leaves: &mut Vec<Leaf>,
 ) -> Summary {
-    run_and_summarize_inner::<true>(m, pool, prog, budget, leaves)
+    run_and_summarize_inner::<true>(m, pool, prog, budget, leaves, true)
 }
 
 #[cfg(test)]

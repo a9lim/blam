@@ -45,7 +45,7 @@ with tools/omega/bound.py.";
 
 /// Counts the normal form's leading abstractions from the streamed bits:
 /// a λ is the token `00`, an application `01`, a variable `1ⁿ0`.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct LeadSink {
     lead: u32,
     half: bool,
@@ -53,6 +53,19 @@ struct LeadSink {
 }
 
 impl Sink for LeadSink {
+    const SUPPORTS_NORM_MEMO: bool = true;
+    const NORM_MEMO_DEPTH_INDEPENDENT: bool = true;
+
+    #[inline]
+    fn memo_snap(&self) -> Option<u64> {
+        if self.done {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn zero(&mut self) {
         if !self.done {
             if self.half {
@@ -62,23 +75,51 @@ impl Sink for LeadSink {
             self.half = !self.half;
         }
     }
+    #[inline]
     fn one(&mut self) {
         self.done = true;
     }
+    #[inline]
+    fn lam(&mut self) {
+        if !self.done {
+            self.lead = (self.lead + 1).min(31);
+        }
+    }
+    #[inline]
+    fn app(&mut self) {
+        self.done = true;
+    }
+    #[inline]
+    fn apps(&mut self, n: usize) {
+        if n > 0 {
+            self.done = true;
+        }
+    }
+    #[inline]
     fn var(&mut self, _n: u32) {
         self.done = true;
     }
 }
 
+#[inline(always)]
+fn has_0100(enc: u64, len: u8) -> bool {
+    let valid = (1u64 << (len - 3)) - 1;
+    ((!enc >> 3) & (enc >> 2) & (!enc >> 1) & !enc & valid) != 0
+}
+
 /// Leading binder count L of a packed closed term, and the bitmask of the
 /// leading binders its body uses (bit p − 1 for binder p, 1 = outermost).
 fn leading(enc: u64, len: u8) -> (u32, u64) {
-    let bit = |i: u32| (enc >> (len as u32 - 1 - i)) & 1 == 1;
-    let mut i = 0u32;
+    let mut bits = enc << (64 - len);
+    let mut left = u32::from(len);
     let mut lead = 0u32;
-    while i + 1 < len as u32 && !bit(i) && !bit(i + 1) {
+    while left >= 2 && (bits >> 62) == 0 {
         lead += 1;
-        i += 2;
+        bits <<= 2;
+        left -= 2;
+    }
+    if lead == 0 {
+        return (0, 0);
     }
     // Walk the body with a stack of pending-slot depths.
     let mut used = 0u64;
@@ -89,29 +130,30 @@ fn leading(enc: u64, len: u8) -> (u32, u64) {
     while sp > 0 {
         sp -= 1;
         let d = stack[sp];
-        if bit(i) {
-            let mut v = 0u32;
-            while bit(i) {
-                v += 1;
-                i += 1;
-            }
-            i += 1;
+        if (bits as i64) < 0 {
+            let v = bits.leading_ones();
+            let shift = v + 1;
+            bits = if shift == 64 { 0 } else { bits << shift };
+            left -= shift;
             let p = d + 1 - v; // binder position counted from the outside
             if p <= lead {
                 used |= 1 << (p - 1);
             }
-        } else if bit(i + 1) {
-            i += 2;
-            stack[sp] = d;
-            stack[sp + 1] = d;
-            sp += 2;
         } else {
-            i += 2;
-            stack[sp] = d + 1;
-            sp += 1;
+            let is_app = (bits >> 62) & 1 != 0;
+            bits <<= 2;
+            left -= 2;
+            if is_app {
+                stack[sp] = d;
+                stack[sp + 1] = d;
+                sp += 2;
+            } else {
+                stack[sp] = d + 1;
+                sp += 1;
+            }
         }
     }
-    debug_assert_eq!(i, len as u32);
+    debug_assert_eq!(left, 0);
     (lead, used)
 }
 
@@ -251,71 +293,114 @@ pub fn run(argv: &[String]) -> R<()> {
     args::build_pool(threads)?;
 
     let t0 = Instant::now();
-    let mut acc = Acc::new(max_n as usize);
+    // Pool all sizes `min_n..=max_n` into a single Phase A and a single
+    // Phase B: `omega leaves` has no cross-size dependencies, so pooling
+    // eliminates 30+ inter-size barriers, overlaps slow rescues across sizes,
+    // and allocates one `Acc` per worker thread instead of per size.
+    let nthreads = rayon::current_num_threads();
+    let mut all_tasks = Vec::new();
     for n in min_n..=max_n {
-        // Two-phase, like the census: generation fused with the cheap rungs
-        // across a range-split par_iter, then the ~0.3% survivors through
-        // rayon at single-term granularity, so no leaf task strands a cluster
-        // of expensive terms on one core.
-        let tasks = interleave_tasks(split_tasks(n, rayon::current_num_threads() * 64));
-        let (a, survivors) = tasks
-            .par_iter()
-            .map_init(
-                || (Pool::new(), Machine::new()),
-                |(pool, vm), task| {
-                    let mut acc = Acc::new(max_n as usize);
-                    let mut surv = Vec::new();
-                    let mut sink = LeadSink::default();
-                    run_task(task, &mut |enc, len| {
-                        pool.clear();
-                        let root = pool.decode_u64(enc, len).expect("valid term");
-                        match ladder::adjudicate_fast(&cfg, pool, vm, root, &mut sink) {
-                            FastOutcome::Done(o) => record(&mut acc, &o, enc, len, &sink),
-                            FastOutcome::Survivor => surv.push((enc, len)),
-                        }
-                    });
-                    (acc, surv)
-                },
-            )
-            .reduce(
-                || (Acc::new(max_n as usize), Vec::new()),
-                |(a, mut s), (b, t)| {
-                    s.extend(t);
-                    (a.merge(b), s)
-                },
-            );
-        let b = {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let workers = rayon::current_num_threads().min(survivors.len());
-            (0..workers)
-                .into_par_iter()
-                .map(|_| {
-                    let mut pool = Pool::new();
-                    let mut vm = Machine::new();
-                    let mut acc = Acc::new(max_n as usize);
-                    let mut sink = LeadSink::default();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&(enc, len)) = survivors.get(i) else {
-                            break;
-                        };
-                        pool.clear();
-                        let root = pool.decode_u64(enc, len).expect("valid term");
-                        let o = ladder::adjudicate_slow(&cfg, &pool, &mut vm, root, &mut sink);
-                        record(&mut acc, &o, enc, len, &sink);
-                    }
-                    acc
-                })
-                .reduce(|| Acc::new(max_n as usize), Acc::merge)
-        };
-        acc = acc.merge(a).merge(b);
-        eprintln!(
-            "n={n}: halt {} ({} slow-path survivors, {:.1}s total)",
-            acc.halt[n as usize],
-            survivors.len(),
-            t0.elapsed().as_secs_f64()
-        );
+        all_tasks.extend(interleave_tasks(split_tasks(n, nthreads * 32)));
     }
+    let (a, survivors) = all_tasks
+        .par_iter()
+        .fold(
+            || {
+                (
+                    Pool::new(),
+                    Machine::new(),
+                    Acc::new(max_n as usize),
+                    Vec::new(),
+                )
+            },
+            |(mut pool, mut vm, mut acc, mut surv), task| {
+                let mut sink = LeadSink::default();
+                run_task(task, &mut |enc, len| {
+                    if cfg.prescan && !has_0100(enc, len) {
+                        let (lead, used) = leading(enc, len);
+                        acc.record(len as usize, lead, used, lead);
+                        return;
+                    }
+                    pool.clear();
+                    let root = pool.decode_u64(enc, len).expect("valid term");
+                    match ladder::adjudicate_fast(&cfg, &pool, &mut vm, root, &mut sink) {
+                        FastOutcome::Done(o) => record(&mut acc, &o, enc, len, &sink),
+                        FastOutcome::Survivor => surv.push((enc, len)),
+                    }
+                });
+                (pool, vm, acc, surv)
+            },
+        )
+        .map(|(_, _, acc, surv)| (acc, surv))
+        .reduce(
+            || (Acc::new(max_n as usize), Vec::new()),
+            |(a, mut s), (b, t)| {
+                s.extend(t);
+                (a.merge(b), s)
+            },
+        );
+    let acc = if survivors.is_empty() {
+        a
+    } else {
+        let rescue_keep = 12usize << 20;
+        let merged = std::sync::Mutex::new(a);
+        thread_local! {
+            static OMEGA_VM: std::cell::RefCell<Option<(Pool, Machine)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        rayon::scope(|s| {
+            let merged_ref = &merged;
+            survivors.par_chunks(16).for_each(|chunk| {
+                let mut done = Vec::with_capacity(16);
+                let mut sink = LeadSink::default();
+                OMEGA_VM.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let (pool, vm) =
+                        slot.get_or_insert_with(|| (Pool::new(), Machine::with_keep(rescue_keep)));
+                    vm.set_keep(rescue_keep);
+                    for &(enc, len) in chunk {
+                        pool.clear();
+                        let root = pool.decode_u64(enc, len).expect("valid term");
+                        match ladder::adjudicate_pre_rescue(&cfg, pool, vm, root, &mut sink) {
+                            ladder::PreRescue::Done(o) => done.push((o, enc, len, sink)),
+                            ladder::PreRescue::NeedsRescue(job) => {
+                                s.spawn(move |_| {
+                                    let mut rsink = LeadSink::default();
+                                    let o = OMEGA_VM.with(|rcell| {
+                                        let mut rslot = rcell.borrow_mut();
+                                        let (rpool, rvm) = rslot.get_or_insert_with(|| {
+                                            (Pool::new(), Machine::with_keep(rescue_keep))
+                                        });
+                                        rvm.set_keep(rescue_keep);
+                                        rpool.clear();
+                                        let rroot = rpool.decode_u64(enc, len).expect("valid term");
+                                        ladder::adjudicate_rescue(
+                                            &cfg, rpool, rvm, rroot, job, &mut rsink,
+                                        )
+                                    });
+                                    let mut g = merged_ref.lock().unwrap();
+                                    record(&mut g, &o, enc, len, &rsink);
+                                });
+                            }
+                        }
+                    }
+                });
+                if !done.is_empty() {
+                    let mut g = merged_ref.lock().unwrap();
+                    for (o, enc, len, sink) in &done {
+                        record(&mut g, o, *enc, *len, sink);
+                    }
+                }
+            });
+        });
+        merged.into_inner().unwrap()
+    };
+    let total_halt: u64 = acc.halt.iter().sum();
+    eprintln!(
+        "n={min_n}..{max_n}: halt {total_halt} ({} slow-path survivors, {:.1}s total)",
+        survivors.len(),
+        t0.elapsed().as_secs_f64()
+    );
 
     let io = |e: std::io::Error| format!("blam omega: write failed: {e}");
     writeln!(

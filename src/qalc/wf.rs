@@ -16,7 +16,7 @@ use super::mark::{
     rs_is_canonical, Alpha, Frame, GateTag, KdKey, KsHead, LogEntry, Lp, RetainCargo, TapeEntry,
 };
 use super::state::{RunCore, Vb};
-use super::term::{binder_path, level, subterm, GateName, Term};
+use super::term::{binder_prefix_len, level, subterm, GateName, Term};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Violation {
@@ -147,12 +147,10 @@ pub fn closed_gate1_term(term: &Term) -> bool {
 }
 
 fn lp_local_ok(term: &Term, lp: &Lp) -> bool {
-    let Some(binder) = binder_path(term, &lp.occ) else {
+    let Some(bp_len) = binder_prefix_len(term, &lp.occ) else {
         return false;
     };
-    level(&lp.occ)
-        .checked_sub(level(&binder))
-        .is_some_and(|required| required == lp.slice.len())
+    level(&lp.occ[bp_len..]) == lp.slice.len()
 }
 
 fn alpha_local_ok(term: &Term, alpha: &Alpha) -> bool {
@@ -306,9 +304,162 @@ fn bitfree_keys(storage: &[KsHead]) -> HashSet<KdKey> {
 }
 
 /// Check the live Gate-1 W0--W9 subset on one projected kernel token.
+#[cfg(test)]
 pub fn check(term: &Term, state: &RunCore) -> Vec<Violation> {
-    let w0 = !closed_gate1_term(term)
-        || subterm(term, &state.path).is_none()
+    if !closed_gate1_term(term) {
+        return vec![Violation::W0];
+    }
+    check_assuming_closed_term(term, state)
+}
+
+/// Fast zero-allocation Gate-1 WF check on an unprojected composed `RunCore`
+/// when `rs`, `ks`, and `vb` are empty and no `Alpha` occurs anywhere in `log`
+/// or `tape`. Falls back cleanly to `kernel_projection` +
+/// `check_assuming_closed_term` whenever `rs`/`ks`/`vb` is non-empty or an
+/// `Alpha` is encountered, guaranteeing 100% equivalence to
+/// `check_assuming_closed_term(term, &kernel_projection(token)).is_empty()`.
+pub(super) fn composed_run_wf_ok_assuming_closed_term(term: &Term, token: &RunCore) -> bool {
+    if !token.rs.is_empty() || !token.ks.is_empty() || token.vb.is_some() {
+        let core = kernel_projection(token);
+        return check_assuming_closed_term(term, &core).is_empty();
+    }
+    if subterm(term, &token.path).is_none() || token.log.len() != level(&token.path) {
+        return false;
+    }
+
+    // Inline stack for recursive log checking (handles depth <= 32 with zero heap alloc).
+    enum LogCheck {
+        Ok(usize), // gamma count
+        Invalid,
+        HasAlpha,
+    }
+    fn check_log_slice(term: &Term, slice: &[LogEntry]) -> LogCheck {
+        let mut stack: [Option<&LogEntry>; 32] = [None; 32];
+        let mut sp = 0usize;
+        let mut overflow: Vec<&LogEntry> = Vec::new();
+        for entry in slice {
+            if sp < 32 {
+                stack[sp] = Some(entry);
+                sp += 1;
+            } else {
+                overflow.push(entry);
+            }
+        }
+        let mut gamma = 0usize;
+        loop {
+            let entry = if let Some(e) = overflow.pop() {
+                e
+            } else if sp > 0 {
+                sp -= 1;
+                stack[sp].unwrap()
+            } else {
+                return LogCheck::Ok(gamma);
+            };
+            match entry {
+                LogEntry::Lp(lp) => {
+                    if !lp_local_ok(term, lp) {
+                        return LogCheck::Invalid;
+                    }
+                    for child in &lp.slice {
+                        if sp < 32 && overflow.is_empty() {
+                            stack[sp] = Some(child);
+                            sp += 1;
+                        } else {
+                            overflow.push(child);
+                        }
+                    }
+                }
+                LogEntry::Gam(gate) => {
+                    if !gate1_gate(*gate) {
+                        return LogCheck::Invalid;
+                    }
+                    gamma += 1;
+                }
+                LogEntry::Rbl(_) => {
+                    // Projects to `LogEntry::Gam(GateName::H)`.
+                    gamma += 1;
+                }
+                LogEntry::Alpha(_) => return LogCheck::HasAlpha,
+                _ => return LogCheck::Invalid,
+            }
+        }
+    }
+
+    let mut gamma = match check_log_slice(term, &token.log) {
+        LogCheck::Ok(g) => g,
+        LogCheck::Invalid => return false,
+        LogCheck::HasAlpha => {
+            let core = kernel_projection(token);
+            return check_assuming_closed_term(term, &core).is_empty();
+        }
+    };
+    let mut probes = 0usize;
+    let mut rho_count = 0usize;
+    let mut last_is_rho = false;
+    for entry in &token.tape {
+        last_is_rho = false;
+        match entry {
+            TapeEntry::Bullet | TapeEntry::BulletBa => {}
+            TapeEntry::Rho => {
+                rho_count += 1;
+                last_is_rho = true;
+            }
+            TapeEntry::Rb(rb) => {
+                if rb.output.is_empty() && rb.code.is_empty() {
+                    rho_count += 1;
+                    last_is_rho = true;
+                } else {
+                    probes += 1;
+                }
+            }
+            TapeEntry::Rbl(_) => {
+                gamma += 1;
+            }
+            TapeEntry::Gam(gate) => {
+                if !gate1_gate(*gate) {
+                    return false;
+                }
+                gamma += 1;
+            }
+            TapeEntry::Mu(gate) => {
+                if !gate1_gate(*gate) {
+                    return false;
+                }
+                probes += 1;
+            }
+            TapeEntry::Ans(gate, bit) => {
+                if !gate1_gate(*gate) || *bit > 1 {
+                    return false;
+                }
+                probes += 1;
+            }
+            TapeEntry::Lp(lp) => {
+                if !lp_local_ok(term, lp) {
+                    return false;
+                }
+                match check_log_slice(term, &lp.slice) {
+                    LogCheck::Ok(g) => gamma += g,
+                    LogCheck::Invalid => return false,
+                    LogCheck::HasAlpha => {
+                        let core = kernel_projection(token);
+                        return check_assuming_closed_term(term, &core).is_empty();
+                    }
+                }
+            }
+            TapeEntry::Alpha(_) => {
+                let core = kernel_projection(token);
+                return check_assuming_closed_term(term, &core).is_empty();
+            }
+            _ => return false,
+        }
+    }
+    gamma == probes && last_is_rho && rho_count == 1
+}
+
+/// Same as [`check`], for callers that already verified `closed_gate1_term(term)`
+/// once over a carrier of many states.
+pub(super) fn check_assuming_closed_term(term: &Term, state: &RunCore) -> Vec<Violation> {
+    let w0 = subterm(term, &state.path).is_none()
         || !logs_ok(term, state.log.iter())
         || !tape_ok(term, &state.tape)
         || !state.rs.iter().all(|frame| frame_ok(term, frame))
@@ -324,11 +475,12 @@ pub fn check(term: &Term, state: &RunCore) -> Vec<Violation> {
     }
 
     let mut frame_keys = HashSet::default();
-    if !state
-        .rs
-        .iter()
-        .all(|frame| frame_keys.insert(key(frame.gate, &frame.instance)))
-        || !rs_is_canonical(&state.rs)
+    if !state.rs.is_empty()
+        && (!state
+            .rs
+            .iter()
+            .all(|frame| frame_keys.insert(key(frame.gate, &frame.instance)))
+            || !rs_is_canonical(&state.rs))
     {
         bad.push(Violation::W2);
     }
@@ -359,7 +511,11 @@ pub fn check(term: &Term, state: &RunCore) -> Vec<Violation> {
         bad.push(Violation::W3);
     }
 
-    let bitfree = bitfree_keys(&state.ks);
+    let bitfree = if state.ks.is_empty() {
+        HashSet::default()
+    } else {
+        bitfree_keys(&state.ks)
+    };
     if let (Some(vb), Some(LogEntry::Lp(instance))) = (&state.vb, state.log.first()) {
         let active = key(vb.gate, instance);
         let frame = state.rs.iter().any(|f| key(f.gate, &f.instance) == active);
@@ -439,15 +595,17 @@ pub fn check(term: &Term, state: &RunCore) -> Vec<Violation> {
         });
     }
     let mut burial = HashSet::default();
-    for entry in &state.ks {
-        if let KsHead::RetainWhole(cargo) = entry {
-            walk_alpha_cargo(cargo, |a| {
-                burial.insert(key(a.gate, &a.instance));
-            });
+    if !bitfree.is_empty() {
+        for entry in &state.ks {
+            if let KsHead::RetainWhole(cargo) = entry {
+                walk_alpha_cargo(cargo, |a| {
+                    burial.insert(key(a.gate, &a.instance));
+                });
+            }
         }
-    }
-    if answerable.union(&burial).any(|k| bitfree.contains(k)) {
-        bad.push(Violation::W8);
+        if answerable.union(&burial).any(|k| bitfree.contains(k)) {
+            bad.push(Violation::W8);
+        }
     }
     if tickets.values().any(|count| *count > 1) {
         bad.push(Violation::W9);

@@ -11,7 +11,9 @@
 //! prover, not an enumeration-throughput path.
 
 use crate::blc::Term;
+use crate::classical::escalation::mix;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::str::FromStr;
 
@@ -478,6 +480,714 @@ impl fmt::Display for CheckFail {
 
 impl std::error::Error for CheckFail {}
 
+/// Cached O(1) subtree metadata for [`ITerm`]: node count, largest free
+/// variable (0 = pattern-closed), structural hash, and metavariable presence.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IMeta {
+    nodes: u64,
+    mf: u32,
+    hash: u64,
+    has_meta: bool,
+}
+
+const IH_VAR: u64 = 0x517C_C1B7_2722_0A95;
+const IH_META: u64 = 0x6A09_E667_F3BC_C908;
+const IH_LAM: u64 = 0xA5A5_5A5A_C100_11EB;
+const IH_APP: u64 = 0x0DD1_CAFE_0DD1_CAFE;
+
+/// Internal meta-cached pattern term used by the reduction/verification and
+/// discovery loops. Public APIs convert at the boundary (`PTerm` stays an
+/// open enum); internally `nodes()`, `mf()`, `contains_meta()`, `Hash`, and
+/// `PartialEq` fast-path rejection are all O(1) even on heavily shared DAGs.
+#[derive(Clone, Debug)]
+pub(crate) enum ITerm {
+    Var(u32),
+    Meta(u32),
+    Lam(Rc<(ITerm, IMeta)>),
+    App(Rc<(ITerm, ITerm, IMeta)>),
+}
+
+impl ITerm {
+    #[inline]
+    pub(crate) fn nodes(&self) -> u64 {
+        match self {
+            ITerm::Var(_) | ITerm::Meta(_) => 1,
+            ITerm::Lam(x) => x.1.nodes,
+            ITerm::App(x) => x.2.nodes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mf(&self) -> u32 {
+        match self {
+            ITerm::Var(n) => *n,
+            ITerm::Meta(_) => 0,
+            ITerm::Lam(x) => x.1.mf,
+            ITerm::App(x) => x.2.mf,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_meta(&self) -> bool {
+        match self {
+            ITerm::Meta(_) => true,
+            ITerm::Var(_) => false,
+            ITerm::Lam(x) => x.1.has_meta,
+            ITerm::App(x) => x.2.has_meta,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hash64(&self) -> u64 {
+        match self {
+            ITerm::Var(n) => mix(IH_VAR ^ u64::from(*n)),
+            ITerm::Meta(i) => mix(IH_META ^ u64::from(*i)),
+            ITerm::Lam(x) => x.1.hash,
+            ITerm::App(x) => x.2.hash,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lam(b: ITerm) -> ITerm {
+        let m = IMeta {
+            nodes: 1u64.saturating_add(b.nodes()),
+            mf: b.mf().saturating_sub(1),
+            hash: mix(b.hash64() ^ IH_LAM),
+            has_meta: b.contains_meta(),
+        };
+        ITerm::Lam(Rc::new((b, m)))
+    }
+
+    #[inline]
+    pub(crate) fn app(f: ITerm, a: ITerm) -> ITerm {
+        let m = IMeta {
+            nodes: 1u64.saturating_add(f.nodes()).saturating_add(a.nodes()),
+            mf: f.mf().max(a.mf()),
+            hash: mix(f.hash64().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ a.hash64() ^ IH_APP),
+            has_meta: f.contains_meta() || a.contains_meta(),
+        };
+        ITerm::App(Rc::new((f, a, m)))
+    }
+
+    pub(crate) fn from_term(t: &Term) -> ITerm {
+        match t {
+            Term::Var(n) => ITerm::Var(*n),
+            Term::Lam(b) => ITerm::lam(ITerm::from_term(b)),
+            Term::App(f, a) => ITerm::app(ITerm::from_term(f), ITerm::from_term(a)),
+        }
+    }
+
+    pub(crate) fn from_pterm(t: &PTerm) -> ITerm {
+        match t {
+            PTerm::Var(n) => ITerm::Var(*n),
+            PTerm::Meta(i) => ITerm::Meta(*i),
+            PTerm::Lam(b) => ITerm::lam(ITerm::from_pterm(b)),
+            PTerm::App(f, a) => ITerm::app(ITerm::from_pterm(f), ITerm::from_pterm(a)),
+        }
+    }
+
+    pub(crate) fn to_pterm(&self) -> PTerm {
+        match self {
+            ITerm::Var(n) => PTerm::Var(*n),
+            ITerm::Meta(i) => PTerm::Meta(*i),
+            ITerm::Lam(x) => plam(x.0.to_pterm()),
+            ITerm::App(x) => papp(x.0.to_pterm(), x.1.to_pterm()),
+        }
+    }
+
+    #[cfg(any(test, feature = "lab"))]
+    pub(crate) fn to_term(&self) -> Option<Term> {
+        if self.contains_meta() {
+            return None;
+        }
+        match self {
+            ITerm::Var(n) => Some(Term::Var(*n)),
+            ITerm::Lam(x) => Some(Term::Lam(Rc::new(x.0.to_term()?))),
+            ITerm::App(x) => Some(Term::App(Rc::new(x.0.to_term()?), Rc::new(x.1.to_term()?))),
+            ITerm::Meta(_) => None,
+        }
+    }
+}
+
+impl PartialEq for ITerm {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ITerm::Var(a), ITerm::Var(b)) => a == b,
+            (ITerm::Meta(a), ITerm::Meta(b)) => a == b,
+            (ITerm::Lam(x), ITerm::Lam(y)) => {
+                Rc::ptr_eq(x, y) || (x.1.hash == y.1.hash && x.1.nodes == y.1.nodes && x.0 == y.0)
+            }
+            (ITerm::App(x), ITerm::App(y)) => {
+                Rc::ptr_eq(x, y)
+                    || (x.2.hash == y.2.hash && x.2.nodes == y.2.nodes && x.0 == y.0 && x.1 == y.1)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ITerm {}
+
+impl Hash for ITerm {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash64());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IStep {
+    Did(ITerm, i64),
+    MetaHead,
+    Nf,
+    TooBig,
+}
+
+#[inline]
+fn iterm_ptr(t: &ITerm) -> usize {
+    match t {
+        ITerm::Lam(x) => Rc::as_ptr(x) as usize,
+        ITerm::App(x) => Rc::as_ptr(x) as usize,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        mix(self.0)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(7) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0 = self.0.rotate_left(7) ^ (n as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.0 = self.0.rotate_left(7) ^ u64::from(n);
+    }
+}
+
+type PtrMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
+
+struct HeadScratch {
+    shift_memo: PtrMap<(usize, u32), Option<ITerm>>,
+    subst_memo: PtrMap<(usize, u32), Option<ITerm>>,
+    count_memo: PtrMap<(usize, u32), u64>,
+    shift_cache: Vec<Option<ITerm>>,
+}
+
+impl HeadScratch {
+    fn new() -> Self {
+        Self {
+            shift_memo: PtrMap::default(),
+            subst_memo: PtrMap::default(),
+            count_memo: PtrMap::default(),
+            shift_cache: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static HEAD_SCRATCH: std::cell::RefCell<HeadScratch> =
+        std::cell::RefCell::new(HeadScratch::new());
+}
+
+fn shift_above_i_with(
+    t: &ITerm,
+    d: u32,
+    cutoff: u32,
+    memo: &mut PtrMap<(usize, u32), Option<ITerm>>,
+) -> Option<ITerm> {
+    fn go(
+        t: &ITerm,
+        d: u32,
+        cutoff: u32,
+        memo: &mut PtrMap<(usize, u32), Option<ITerm>>,
+    ) -> Option<ITerm> {
+        if t.mf() <= cutoff {
+            return None;
+        }
+        let use_memo = t.nodes() > 32;
+        if use_memo {
+            let key = (iterm_ptr(t), cutoff);
+            if let Some(hit) = memo.get(&key) {
+                return hit.clone();
+            }
+        }
+        let res = match t {
+            ITerm::Var(n) => Some(ITerm::Var(n + d)),
+            ITerm::Lam(x) => go(&x.0, d, cutoff + 1, memo).map(ITerm::lam),
+            ITerm::App(x) => {
+                let nf = go(&x.0, d, cutoff, memo);
+                let na = go(&x.1, d, cutoff, memo);
+                if nf.is_none() && na.is_none() {
+                    None
+                } else {
+                    Some(ITerm::app(
+                        nf.unwrap_or_else(|| x.0.clone()),
+                        na.unwrap_or_else(|| x.1.clone()),
+                    ))
+                }
+            }
+            ITerm::Meta(_) => None,
+        };
+        if use_memo {
+            memo.insert((iterm_ptr(t), cutoff), res.clone());
+        }
+        res
+    }
+    if t.mf() <= cutoff {
+        return None;
+    }
+    if t.nodes() <= 32 {
+        fn small(t: &ITerm, d: u32, cutoff: u32) -> Option<ITerm> {
+            if t.mf() <= cutoff {
+                return None;
+            }
+            match t {
+                ITerm::Var(n) => Some(ITerm::Var(n + d)),
+                ITerm::Lam(x) => small(&x.0, d, cutoff + 1).map(ITerm::lam),
+                ITerm::App(x) => {
+                    let nf = small(&x.0, d, cutoff);
+                    let na = small(&x.1, d, cutoff);
+                    if nf.is_none() && na.is_none() {
+                        None
+                    } else {
+                        Some(ITerm::app(
+                            nf.unwrap_or_else(|| x.0.clone()),
+                            na.unwrap_or_else(|| x.1.clone()),
+                        ))
+                    }
+                }
+                ITerm::Meta(_) => None,
+            }
+        }
+        return small(t, d, cutoff);
+    }
+    memo.clear();
+    let res = go(t, d, cutoff, memo);
+    memo.clear();
+    if memo.capacity() > 16_384 {
+        *memo = PtrMap::default();
+    }
+    res
+}
+
+fn subst_dec_i_with(t: &ITerm, j: u32, s: &ITerm, sc: &mut HeadScratch) -> ITerm {
+    let s_closed = s.mf() == 0;
+    if t.mf() < j {
+        return t.clone();
+    }
+    if t.nodes() <= 32 && (s_closed || s.nodes() <= 32) {
+        fn small(t: &ITerm, j: u32, j0: u32, s: &ITerm, s_closed: bool) -> Option<ITerm> {
+            if t.mf() < j {
+                return None;
+            }
+            match t {
+                ITerm::Var(n) => {
+                    if *n == j {
+                        let depth = j - j0;
+                        if s_closed || depth == 0 {
+                            Some(s.clone())
+                        } else {
+                            let mut empty = PtrMap::default();
+                            Some(
+                                shift_above_i_with(s, depth, 0, &mut empty)
+                                    .unwrap_or_else(|| s.clone()),
+                            )
+                        }
+                    } else {
+                        Some(ITerm::Var(n - 1))
+                    }
+                }
+                ITerm::Meta(_) => None,
+                ITerm::Lam(x) => small(&x.0, j + 1, j0, s, s_closed).map(ITerm::lam),
+                ITerm::App(x) => {
+                    let nf = small(&x.0, j, j0, s, s_closed);
+                    let na = small(&x.1, j, j0, s, s_closed);
+                    if nf.is_none() && na.is_none() {
+                        None
+                    } else {
+                        Some(ITerm::app(
+                            nf.unwrap_or_else(|| x.0.clone()),
+                            na.unwrap_or_else(|| x.1.clone()),
+                        ))
+                    }
+                }
+            }
+        }
+        return small(t, j, j, s, s_closed).unwrap_or_else(|| t.clone());
+    }
+    fn go(
+        t: &ITerm,
+        j: u32,
+        j0: u32,
+        s: &ITerm,
+        s_closed: bool,
+        sc: &mut HeadScratch,
+    ) -> Option<ITerm> {
+        if t.mf() < j {
+            return None;
+        }
+        let use_memo = t.nodes() > 32;
+        if use_memo {
+            let key = (iterm_ptr(t), j);
+            if let Some(hit) = sc.subst_memo.get(&key) {
+                return hit.clone();
+            }
+        }
+        let res = match t {
+            ITerm::Var(n) => {
+                if *n == j {
+                    let depth = (j - j0) as usize;
+                    if s_closed || depth == 0 {
+                        Some(s.clone())
+                    } else {
+                        if sc.shift_cache.len() <= depth {
+                            sc.shift_cache.resize(depth + 1, None);
+                        }
+                        if sc.shift_cache[depth].is_none() {
+                            let shifted =
+                                shift_above_i_with(s, depth as u32, 0, &mut sc.shift_memo)
+                                    .unwrap_or_else(|| s.clone());
+                            sc.shift_cache[depth] = Some(shifted);
+                        }
+                        sc.shift_cache[depth].clone()
+                    }
+                } else {
+                    Some(ITerm::Var(n - 1))
+                }
+            }
+            ITerm::Meta(_) => None,
+            ITerm::Lam(x) => go(&x.0, j + 1, j0, s, s_closed, sc).map(ITerm::lam),
+            ITerm::App(x) => {
+                let nf = go(&x.0, j, j0, s, s_closed, sc);
+                let na = go(&x.1, j, j0, s, s_closed, sc);
+                if nf.is_none() && na.is_none() {
+                    None
+                } else {
+                    Some(ITerm::app(
+                        nf.unwrap_or_else(|| x.0.clone()),
+                        na.unwrap_or_else(|| x.1.clone()),
+                    ))
+                }
+            }
+        };
+        if use_memo {
+            sc.subst_memo.insert((iterm_ptr(t), j), res.clone());
+        }
+        res
+    }
+    sc.shift_cache.clear();
+    sc.subst_memo.clear();
+    let res = go(t, j, j, s, s_closed, sc).unwrap_or_else(|| t.clone());
+    sc.shift_cache.clear();
+    sc.subst_memo.clear();
+    if sc.subst_memo.capacity() > 16_384 {
+        sc.subst_memo = PtrMap::default();
+    }
+    res
+}
+
+/// Count occurrences of variable `j` in `t`, preserving DAG sharing via
+/// pointer-keyed memoization and short-circuiting as soon as the count
+/// exceeds `limit` (returning `None`).
+fn count_var_capped_i_with(
+    t: &ITerm,
+    j: u32,
+    limit: u64,
+    memo: &mut PtrMap<(usize, u32), u64>,
+) -> Option<u64> {
+    fn go(t: &ITerm, j: u32, limit: u64, memo: &mut PtrMap<(usize, u32), u64>) -> Option<u64> {
+        if t.mf() < j {
+            return Some(0);
+        }
+        let use_memo = t.nodes() > 32;
+        if use_memo {
+            if let Some(&c) = memo.get(&(iterm_ptr(t), j)) {
+                return (c <= limit).then_some(c);
+            }
+        }
+        let c = match t {
+            ITerm::Var(n) => (*n == j) as u64,
+            ITerm::Meta(_) => 0,
+            ITerm::Lam(x) => go(&x.0, j + 1, limit, memo)?,
+            ITerm::App(x) => {
+                let c1 = go(&x.0, j, limit, memo)?;
+                let c2 = go(&x.1, j, limit - c1, memo)?;
+                c1 + c2
+            }
+        };
+        if c > limit {
+            return None;
+        }
+        if use_memo {
+            memo.insert((iterm_ptr(t), j), c);
+        }
+        Some(c)
+    }
+    if t.mf() < j {
+        return Some(0);
+    }
+    if t.nodes() <= 32 {
+        fn small(t: &ITerm, j: u32, limit: u64) -> Option<u64> {
+            if t.mf() < j {
+                return Some(0);
+            }
+            let c = match t {
+                ITerm::Var(n) => (*n == j) as u64,
+                ITerm::Meta(_) => 0,
+                ITerm::Lam(x) => small(&x.0, j + 1, limit)?,
+                ITerm::App(x) => {
+                    let c1 = small(&x.0, j, limit)?;
+                    let c2 = small(&x.1, j, limit - c1)?;
+                    c1 + c2
+                }
+            };
+            (c <= limit).then_some(c)
+        }
+        return small(t, j, limit);
+    }
+    memo.clear();
+    let res = go(t, j, limit, memo);
+    memo.clear();
+    if memo.capacity() > 16_384 {
+        *memo = PtrMap::default();
+    }
+    res
+}
+
+pub(crate) fn head_step_i(t: &ITerm, max_nodes: u64) -> IStep {
+    match t {
+        ITerm::Var(_) => IStep::Nf,
+        ITerm::Meta(_) => IStep::MetaHead,
+        ITerm::Lam(x) => match head_step_i(&x.0, max_nodes) {
+            IStep::Did(b2, d) => IStep::Did(ITerm::lam(b2), d),
+            other => other,
+        },
+        ITerm::App(x) => match &x.0 {
+            ITerm::Lam(bx) => {
+                let (bsz, asz) = (bx.0.nodes(), x.1.nodes());
+                if bsz > max_nodes {
+                    return IStep::TooBig;
+                }
+                let max_occ = (max_nodes - bsz) / asz.max(1);
+                HEAD_SCRATCH.with(|cell| {
+                    let mut sc = cell.borrow_mut();
+                    let Some(occ) = count_var_capped_i_with(&bx.0, 1, max_occ, &mut sc.count_memo)
+                    else {
+                        return IStep::TooBig;
+                    };
+                    let bound = bsz + occ.saturating_mul(asz);
+                    if bound > max_nodes {
+                        return IStep::TooBig;
+                    }
+                    let delta = (occ * asz) as i64 - occ as i64 - asz as i64 - 2;
+                    IStep::Did(subst_dec_i_with(&bx.0, 1, &x.1, &mut sc), delta)
+                })
+            }
+            ITerm::Meta(_) => IStep::MetaHead,
+            _ => match head_step_i(&x.0, max_nodes) {
+                IStep::Did(f2, d) => IStep::Did(ITerm::app(f2, x.1.clone()), d),
+                other => other,
+            },
+        },
+    }
+}
+
+/// Explicit head-spine representation for `ITerm` head-reduction traces:
+/// avoids O(arity) spine traversal and O(arity) `Rc` spine rebuilding on
+/// every β-step.
+#[cfg(any(test, feature = "lab"))]
+pub(crate) struct HeadState {
+    pub(crate) lams: u32,
+    pub(crate) head: ITerm,
+    /// Spine arguments, innermost (applied directly to `head`) at `spine.last()`.
+    pub(crate) spine: Vec<ITerm>,
+    /// Sum of `a.nodes()` over `spine`.
+    pub(crate) spine_nodes: u64,
+}
+
+#[cfg(any(test, feature = "lab"))]
+pub(crate) enum HeadStep {
+    Did,
+    Nf,
+    MetaHead,
+    TooBig,
+}
+
+#[cfg(any(test, feature = "lab"))]
+impl HeadState {
+    pub(crate) fn from_iterm(mut t: ITerm) -> Self {
+        let mut s = Self {
+            lams: 0,
+            head: ITerm::Var(1),
+            spine: Vec::new(),
+            spine_nodes: 0,
+        };
+        s.unwind(&mut t);
+        s.head = t;
+        s
+    }
+
+    #[inline]
+    fn unwind(&mut self, t: &mut ITerm) {
+        loop {
+            match t {
+                ITerm::App(x) => {
+                    let a = x.1.clone();
+                    self.spine_nodes += a.nodes();
+                    self.spine.push(a);
+                    *t = x.0.clone();
+                }
+                ITerm::Lam(x) if self.spine.is_empty() => {
+                    self.lams += 1;
+                    *t = x.0.clone();
+                }
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn total_nodes(&self) -> u64 {
+        u64::from(self.lams) + self.head.nodes() + self.spine_nodes + self.spine.len() as u64
+    }
+
+    pub(crate) fn step(&mut self, max_nodes: u64) -> HeadStep {
+        if self.spine.is_empty() {
+            return match self.head {
+                ITerm::Var(_) => HeadStep::Nf,
+                ITerm::Meta(_) => HeadStep::MetaHead,
+                ITerm::Lam(_) | ITerm::App(_) => unreachable!("unwound invariant"),
+            };
+        }
+        match &self.head {
+            ITerm::Lam(bx) => {
+                let arg = self.spine.pop().expect("non-empty spine");
+                self.spine_nodes -= arg.nodes();
+                let (bsz, asz) = (bx.0.nodes(), arg.nodes());
+                if bsz > max_nodes {
+                    return HeadStep::TooBig;
+                }
+                let max_occ = (max_nodes - bsz) / asz.max(1);
+                let next_opt = HEAD_SCRATCH.with(|cell| {
+                    let mut sc = cell.borrow_mut();
+                    let occ = count_var_capped_i_with(&bx.0, 1, max_occ, &mut sc.count_memo)?;
+                    let bound = bsz + occ.saturating_mul(asz);
+                    if bound > max_nodes {
+                        return None;
+                    }
+                    Some(subst_dec_i_with(&bx.0, 1, &arg, &mut sc))
+                });
+                let Some(mut next) = next_opt else {
+                    return HeadStep::TooBig;
+                };
+                self.unwind(&mut next);
+                self.head = next;
+                HeadStep::Did
+            }
+            ITerm::Meta(_) => HeadStep::MetaHead,
+            ITerm::Var(_) => HeadStep::Nf,
+            ITerm::App(_) => unreachable!("unwound invariant"),
+        }
+    }
+
+    pub(crate) fn to_pterm(&self) -> PTerm {
+        let mut cur = self.head.to_pterm();
+        for a in self.spine.iter().rev() {
+            cur = papp(cur, a.to_pterm());
+        }
+        for _ in 0..self.lams {
+            cur = plam(cur);
+        }
+        cur
+    }
+}
+
+pub(crate) fn strip_lams_i(mut t: &ITerm) -> (u32, &ITerm) {
+    let mut k = 0;
+    while let ITerm::Lam(x) = t {
+        k += 1;
+        t = &x.0;
+    }
+    (k, t)
+}
+
+/// Allocation-free check for `plug_i(w, z) == target`.
+#[cfg(any(test, feature = "lab"))]
+pub(crate) fn eq_plugged_i(w: &ITerm, z: &ITerm, target: &ITerm) -> bool {
+    if !w.contains_meta() {
+        return w == target;
+    }
+    match (w, target) {
+        (ITerm::Meta(_), _) => z == target,
+        (ITerm::Lam(wx), ITerm::Lam(tx)) => eq_plugged_i(&wx.0, z, &tx.0),
+        (ITerm::App(wx), ITerm::App(tx)) => {
+            eq_plugged_i(&wx.0, z, &tx.0) && eq_plugged_i(&wx.1, z, &tx.1)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn spine_i(t: &ITerm) -> Option<(&ITerm, Vec<&ITerm>)> {
+    let (mut f, mut args) = match t {
+        ITerm::App(x) => (&x.0, vec![&x.1]),
+        _ => return None,
+    };
+    while let ITerm::App(x) = f {
+        args.push(&x.1);
+        f = &x.0;
+    }
+    args.reverse();
+    Some((f, args))
+}
+
+fn match_wrapper_i(w: &ITerm, x: &ITerm) -> Option<ITerm> {
+    fn go(w: &ITerm, x: &ITerm, out: &mut Option<ITerm>) -> bool {
+        match (w, x) {
+            (ITerm::Meta(_), _) => match out {
+                Some(prev) => prev == x,
+                None => {
+                    *out = Some(x.clone());
+                    true
+                }
+            },
+            (ITerm::Var(a), ITerm::Var(b)) => a == b,
+            (ITerm::Lam(wb), ITerm::Lam(xb)) => go(&wb.0, &xb.0, out),
+            (ITerm::App(wf), ITerm::App(xf)) => go(&wf.0, &xf.0, out) && go(&wf.1, &xf.1, out),
+            _ => false,
+        }
+    }
+    let mut out = None;
+    if go(w, x, &mut out) {
+        out
+    } else {
+        None
+    }
+}
+
+fn tower_index_i(w: &ITerm, c0: &ITerm, x: &ITerm) -> Option<u32> {
+    let mut cur = x.clone();
+    let mut n = 0u32;
+    loop {
+        if cur == *c0 {
+            return Some(n);
+        }
+        let inner = match_wrapper_i(w, &cur)?;
+        cur = inner;
+        n += 1;
+    }
+}
+
 /// Verify the pattern reduction `l →ₕ⁺ r` (exact syntactic match) with
 /// every *proper source state* — `l` and every state before `r` — a
 /// non-abstraction and non-`Meta`, within `max_steps`. Returns the
@@ -498,20 +1208,21 @@ pub fn check_reduces(
     if matches!(l, PTerm::Lam(_) | PTerm::Meta(_)) {
         return Err(CheckFail::BadIntermediate(0));
     }
-    let mut cur = l.clone();
+    let mut cur = ITerm::from_pterm(l);
+    let target = ITerm::from_pterm(r);
     for i in 1..=max_steps {
-        cur = match head_step(&cur, max_nodes) {
-            Step::Did(next, _) => next,
-            Step::MetaHead => return Err(CheckFail::MetaHead(i)),
-            Step::Nf => return Err(CheckFail::ReachedNf(i)),
-            Step::TooBig => return Err(CheckFail::TooBig(i)),
+        cur = match head_step_i(&cur, max_nodes) {
+            IStep::Did(next, _) => next,
+            IStep::MetaHead => return Err(CheckFail::MetaHead(i)),
+            IStep::Nf => return Err(CheckFail::ReachedNf(i)),
+            IStep::TooBig => return Err(CheckFail::TooBig(i)),
         };
-        if cur == *r {
+        if cur == target {
             return Ok(i);
         }
         // Instantiation-stability: `App` and `Var` stay non-abstractions
         // under every closed instantiation; `Lam` and `Meta` do not.
-        if matches!(cur, PTerm::Lam(_) | PTerm::Meta(_)) {
+        if matches!(cur, ITerm::Lam(_) | ITerm::Meta(_)) {
             return Err(CheckFail::BadIntermediate(i));
         }
     }
@@ -748,30 +1459,29 @@ pub fn init_landing(
     init_steps: u32,
     max_nodes: u64,
 ) -> Option<InitLanding> {
-    let mut cur = PTerm::from_term(t);
-    let mut size = cur.nodes() as i64;
+    let mut cur = ITerm::from_term(t);
+    let ai = ITerm::from_pterm(a);
+    let wi = ITerm::from_pterm(w);
+    let c0i = ITerm::from_pterm(c0);
     for i in 0..=init_steps {
-        let (binders, body) = strip_lams(&cur);
-        if let Some((h, args)) = spine(body) {
-            if **h == *a {
-                if let Some(n) = tower_index(w, c0, args[0]) {
+        let (binders, body) = strip_lams_i(&cur);
+        if let Some((h, args)) = spine_i(body) {
+            if *h == ai {
+                if let Some(n) = tower_index_i(&wi, &c0i, args[0]) {
                     return Some(InitLanding {
                         steps: i,
                         tower: n,
                         binders,
-                        trail: args[1..].iter().map(|y| (***y).clone()).collect(),
+                        trail: args[1..].iter().map(|y| y.to_pterm()).collect(),
                     });
                 }
             }
         }
-        if size > max_nodes as i64 {
+        if cur.nodes() > max_nodes {
             break;
         }
-        cur = match head_step(&cur, max_nodes) {
-            Step::Did(next, d) => {
-                size += d;
-                next
-            }
+        cur = match head_step_i(&cur, max_nodes) {
+            IStep::Did(next, _) => next,
             // Concrete terms contain no Meta; Nf means head reduction
             // terminated — INIT can never match past this point.
             _ => break,

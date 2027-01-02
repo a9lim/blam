@@ -138,41 +138,21 @@ impl Dw {
     /// the inverse of num_mul_sqrt2 (A,B,C,D) ↦ ((B−D)/2, (A+C)/2, (B+D)/2, (C−A)/2).
     pub fn reduce(self) -> Dw {
         let mut v = self;
-        // Pair fast path: two inverse steps compose to a plain halving
-        // ((b−d)/2, (a+c)/2, (b+d)/2, (c−a)/2 applied twice returns
-        // (A/2, B/2, C/2, D/2)), and all four coefficients even makes both
-        // of those steps integral — so this can never over-reduce, and the
-        // single-step loop below still handles the tail.
-        while v.k >= 2 && (v.a | v.b | v.c | v.d) & 1 == 0 {
-            v = Dw {
-                a: v.a >> 1,
-                b: v.b >> 1,
-                c: v.c >> 1,
-                d: v.d >> 1,
-                k: v.k - 2,
-            };
+        let or = v.a | v.b | v.c | v.d;
+        if or == 0 {
+            return Dw::ZERO;
         }
-        while v.k > 0 {
-            // Inverse of (A,B,C,D) = (b−d, a+c, b+d, c−a):
-            //   a = (B−D)/2, b = (A+C)/2, c = (B+D)/2, d = (C−A)/2.
-            //
-            // The step applies exactly when all four are integral, i.e.
-            // b,d and a,c agree in parity — and then each HALF always
-            // fits in i128 even where the un-halved sum would not
-            // ((i128::MAX − i128::MIN)/2 < 2^127), so the halves are
-            // computed directly with the floor identities
-            //   (x+y)/2 = (x>>1) + (y>>1) + (x & y & 1)
-            //   (x−y)/2 = (x>>1) − (y>>1) − (!x & y & 1)
-            // (exact here: the sums are even). No overflow is possible,
-            // so `reduce` is total and the result is always the fully
-            // canonical form — which consumers like `is_dyadic` and
-            // `real_parts` rely on, since they read the reduced
-            // representation, not the number. An earlier break-on-
-            // overflow variant returned a *noncanonical* value at the
-            // i128 edge: numerically right, verdict-wrong.
-            if ((v.b ^ v.d) | (v.a ^ v.c)) & 1 != 0 {
-                break;
-            }
+        // O(1) pair fast path: two inverse-√2 steps compose to plain halving.
+        let pairs = or.trailing_zeros().min(v.k / 2);
+        if pairs > 0 {
+            v.a >>= pairs;
+            v.b >>= pairs;
+            v.c >>= pairs;
+            v.d >>= pairs;
+            v.k -= pairs * 2;
+        }
+        // At most one remaining √2 step is possible once not all four are even.
+        if v.k > 0 && ((v.b ^ v.d) | (v.a ^ v.c)) & 1 == 0 {
             v = Dw {
                 a: (v.b >> 1) - (v.d >> 1) - (!v.b & v.d & 1),
                 b: (v.a >> 1) + (v.c >> 1) + (v.a & v.c & 1),
@@ -181,10 +161,24 @@ impl Dw {
                 k: v.k - 1,
             };
         }
+        debug_assert!(v.k == 0 || ((v.b ^ v.d) | (v.a ^ v.c)) & 1 != 0);
         v
     }
 
+    #[inline]
     pub fn add(self, o: Dw) -> Option<Dw> {
+        if self.k == o.k {
+            if self.k > K_CAP {
+                return None;
+            }
+            return Some(Dw {
+                a: self.a.checked_add(o.a)?,
+                b: self.b.checked_add(o.b)?,
+                c: self.c.checked_add(o.c)?,
+                d: self.d.checked_add(o.d)?,
+                k: self.k,
+            });
+        }
         let k = self.k.max(o.k);
         let x = self.raise_k(k)?;
         let y = o.raise_k(k)?;
@@ -224,10 +218,17 @@ impl Dw {
     /// `sub` in that order, failing on the first `None`, sees the same
     /// outcome (both failures are the same fate) and the same partially
     /// updated state.
+    #[inline]
     pub fn add_sub(self, o: Dw) -> Option<(Dw, Dw)> {
-        let k = self.k.max(o.k);
-        let x = self.raise_k(k)?;
-        let y = o.raise_k(k)?;
+        let (x, y, k) = if self.k == o.k {
+            if self.k > K_CAP {
+                return None;
+            }
+            (self, o, self.k)
+        } else {
+            let k = self.k.max(o.k);
+            (self.raise_k(k)?, o.raise_k(k)?, k)
+        };
         let sum = Dw {
             a: x.a.checked_add(y.a)?,
             b: x.b.checked_add(y.b)?,
@@ -525,39 +526,62 @@ impl ExactSum {
     };
 
     /// Add one term. `None` is an already-overflowed input and poisons the
-    /// accumulator; the mirror still tracks every representable term.
+    /// accumulator; the mirror tracks every representable term once overflowed.
+    /// While exact, `re()`/`im()` derive from the exact `Dw`, so the f64
+    /// mirror is only materialized on the rare transition into `Overflow`.
+    #[inline]
     pub fn add(&mut self, d: Option<Dw>) {
         let Some(x) = d else {
             self.poison();
             return;
         };
-        self.re += x.to_f64_re();
-        self.im += x.to_f64_im();
-        if let Sum::Value(v) = self.sum {
-            self.sum = match v.add(x) {
-                Some(s) => Sum::Value(s),
-                None => Sum::Overflow(v),
-            };
+        match self.sum {
+            Sum::Value(v) => match v.add(x) {
+                Some(s) => self.sum = Sum::Value(s),
+                None => {
+                    self.re = v.to_f64_re() + x.to_f64_re();
+                    self.im = v.to_f64_im() + x.to_f64_im();
+                    self.sum = Sum::Overflow(v);
+                }
+            },
+            Sum::Overflow(_) => {
+                self.re += x.to_f64_re();
+                self.im += x.to_f64_im();
+            }
         }
     }
 
     /// Fold another accumulator in (rayon reduce). Overflow is absorbing.
     pub fn merge(&mut self, o: &ExactSum) {
-        self.re += o.re;
-        self.im += o.im;
         match (self.sum, o.sum) {
-            (Sum::Value(a), Sum::Value(b)) => {
-                self.sum = match a.add(b) {
-                    Some(s) => Sum::Value(s),
-                    None => Sum::Overflow(a),
+            (Sum::Value(a), Sum::Value(b)) => match a.add(b) {
+                Some(s) => self.sum = Sum::Value(s),
+                None => {
+                    self.re = a.to_f64_re() + b.to_f64_re();
+                    self.im = a.to_f64_im() + b.to_f64_im();
+                    self.sum = Sum::Overflow(a);
                 }
+            },
+            (Sum::Value(a), Sum::Overflow(_)) => {
+                self.re = a.to_f64_re() + o.re;
+                self.im = a.to_f64_im() + o.im;
+                self.sum = Sum::Overflow(a);
             }
-            _ => self.poison(),
+            (Sum::Overflow(_), Sum::Value(b)) => {
+                self.re += b.to_f64_re();
+                self.im += b.to_f64_im();
+            }
+            (Sum::Overflow(_), Sum::Overflow(_)) => {
+                self.re += o.re;
+                self.im += o.im;
+            }
         }
     }
 
     fn poison(&mut self) {
         if let Sum::Value(v) = self.sum {
+            self.re = v.to_f64_re();
+            self.im = v.to_f64_im();
             self.sum = Sum::Overflow(v);
         }
     }
@@ -633,8 +657,8 @@ impl ExactSum {
             v.c,
             v.d,
             v.k,
-            self.re.to_bits(),
-            self.im.to_bits()
+            self.re().to_bits(),
+            self.im().to_bits()
         )
         .unwrap();
     }

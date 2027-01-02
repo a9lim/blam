@@ -7,10 +7,11 @@ use blam::blc::enumerate::{interleave_tasks, run_task, split_tasks};
 use blam::blc::wire::enc_to_string;
 use blam::qalc::admission::AdmissionTelemetry;
 use blam::qalc::amp::Amp;
+use blam::qalc::readback::NfCarrier;
 use blam::qalc::semantics::{
-    advance_absorbed, error_mass, halt_arrivals, halt_mass, initial_vector, kraft_weight, rho,
-    running_mass, select_probe_profiled_without_digest, select_profiled_without_digest, u, Sector,
-    SelectionKind, SemanticsError,
+    advance_absorbed, error_mass, evolve_on_carrier, halt_arrivals, halt_mass, initial_vector,
+    kraft_weight, rho, running_mass, select_probe_profiled_with_carrier,
+    select_profiled_with_carrier, u_reachable, Sector, SelectionKind, SemanticsError,
 };
 use blam::qalc::term::{from_blc, invoke_ht};
 use blam::qalc::wire::nf_bytes;
@@ -422,6 +423,7 @@ fn parse_invocation(enc: u64, len: u8) -> R<blam::qalc::term::Term> {
 
 struct SelectedSector {
     sector: Sector,
+    carrier: Option<NfCarrier>,
     elapsed: Duration,
     admission: AdmissionTelemetry,
 }
@@ -451,43 +453,54 @@ fn sweep_sector(
         });
     }
     let evolution_started = Instant::now();
-    let mut vector = initial_vector(&selected.sector);
-    let mut peak_support = vector.len();
-    // The clock the retained vector actually stands at: `steps`, or one
-    // short of the transition a capacity cut refused.
-    let mut reached = steps;
-    for at in 1..=steps {
-        // Once an admitted vector has fully absorbed, the remaining
-        // transitions only advance every tick (`advance_absorbed`), so they
-        // are applied at once; everything read below is identical.
-        let stepped = match advance_absorbed(&selected.sector, &vector, steps - at + 1) {
-            Ok(Some(absorbed)) => {
-                vector = absorbed;
-                break;
-            }
-            Ok(None) => u(&selected.sector, &vector),
-            Err(error) => Err(error),
-        };
-        match stepped {
-            Ok(next) => {
-                peak_support = peak_support.max(next.len());
-                if next.len() > support_cap {
-                    tally.capacity[1] += 1;
+    let (vector, peak_support, reached) = if let Some(carrier) = selected.carrier.as_ref() {
+        let ev = evolve_on_carrier(carrier, steps, support_cap)
+            .map_err(|error| semantic_error(enc, len, steps, error))?;
+        if let Some((kind, at)) = ev.cap {
+            tally.capacity[kind] += 1;
+            tally.note_capacity(at, witness);
+        }
+        (ev.vector, ev.peak_support, ev.reached)
+    } else {
+        let mut vector = initial_vector(&selected.sector);
+        let mut peak_support = vector.len();
+        // The clock the retained vector actually stands at: `steps`, or one
+        // short of the transition a capacity cut refused.
+        let mut reached = steps;
+        for at in 1..=steps {
+            // Once an admitted vector has fully absorbed, the remaining
+            // transitions only advance every tick (`advance_absorbed`), so they
+            // are applied at once; everything read below is identical.
+            let stepped = match advance_absorbed(&selected.sector, &vector, steps - at + 1) {
+                Ok(Some(absorbed)) => {
+                    vector = absorbed;
+                    break;
+                }
+                Ok(None) => u_reachable(&selected.sector, &vector),
+                Err(error) => Err(error),
+            };
+            match stepped {
+                Ok(next) => {
+                    peak_support = peak_support.max(next.len());
+                    if next.len() > support_cap {
+                        tally.capacity[1] += 1;
+                        tally.note_capacity(at, witness);
+                        reached = at - 1;
+                        break;
+                    }
+                    vector = next;
+                }
+                Err(SemanticsError::Capacity) => {
+                    tally.capacity[0] += 1;
                     tally.note_capacity(at, witness);
                     reached = at - 1;
                     break;
                 }
-                vector = next;
+                Err(error) => return Err(semantic_error(enc, len, at, error)),
             }
-            Err(SemanticsError::Capacity) => {
-                tally.capacity[0] += 1;
-                tally.note_capacity(at, witness);
-                reached = at - 1;
-                break;
-            }
-            Err(error) => return Err(semantic_error(enc, len, at, error)),
         }
-    }
+        (vector, peak_support, reached)
+    };
     tally.perf.evolution += evolution_started.elapsed();
     tally.note_support(peak_support, witness);
     tally.branched_programs += u64::from(peak_support > 1);
@@ -609,18 +622,19 @@ fn probe_one(
 ) -> R<()> {
     let invocation = parse_invocation(enc, len)?;
     let started = Instant::now();
-    let (sector, telemetry) =
-        select_probe_profiled_without_digest(invocation, ADMISSION_PREFLIGHT_CAP);
+    let (selected, telemetry) =
+        select_probe_profiled_with_carrier(invocation, ADMISSION_PREFLIGHT_CAP);
     let elapsed = started.elapsed();
-    match sector {
-        Some(sector) => sweep_sector(
+    match selected {
+        Some(selected) => sweep_sector(
             enc,
             len,
             steps,
             support_cap,
             collect_matrix,
             SelectedSector {
-                sector,
+                sector: selected.sector,
+                carrier: selected.carrier,
                 elapsed,
                 admission: telemetry,
             },
@@ -686,7 +700,7 @@ fn sweep_deferred(
 ) -> R<()> {
     let invocation = parse_invocation(deferred.enc, deferred.len)?;
     let started = Instant::now();
-    let (sector, full_telemetry) = select_profiled_without_digest(invocation);
+    let (selected, full_telemetry) = select_profiled_with_carrier(invocation);
     let elapsed = started.elapsed();
     let mut telemetry = deferred.probe_telemetry;
     telemetry.merge(full_telemetry);
@@ -698,7 +712,8 @@ fn sweep_deferred(
         support_cap,
         collect_matrix,
         SelectedSector {
-            sector,
+            sector: selected.sector,
+            carrier: selected.carrier,
             elapsed: deferred.probe_elapsed + elapsed,
             admission: telemetry,
         },
@@ -712,7 +727,7 @@ fn sweep_deferred(
 /// the schedule never reaches the report.
 #[allow(clippy::too_many_arguments)]
 fn retry_queue(
-    pool: &rayon::ThreadPool,
+    pool: Option<&rayon::ThreadPool>,
     workers: usize,
     mut deferred: Vec<(usize, DeferredAdmission)>,
     sizes: usize,
@@ -734,33 +749,43 @@ fn retry_queue(
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let merged: Mutex<Vec<Tally>> = Mutex::new((0..sizes).map(|_| Tally::new()).collect());
     let workers = workers.min(deferred.len());
-    pool.scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|_| {
-                let mut local: Vec<Tally> = (0..sizes).map(|_| Tally::new()).collect();
-                while !failed.load(Ordering::Relaxed) {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(size, item)) = deferred.get(at) else {
-                        break;
-                    };
-                    if let Err(error) =
-                        sweep_deferred(item, steps, support_cap, collect_matrix, &mut local[size])
-                    {
-                        failed.store(true, Ordering::Relaxed);
-                        failure
-                            .lock()
-                            .expect("retry failure slot")
-                            .get_or_insert(error);
-                        break;
+    let run_workers = || {
+        rayon::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|_| {
+                    let mut local: Vec<Tally> = (0..sizes).map(|_| Tally::new()).collect();
+                    while !failed.load(Ordering::Relaxed) {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(size, item)) = deferred.get(at) else {
+                            break;
+                        };
+                        if let Err(error) = sweep_deferred(
+                            item,
+                            steps,
+                            support_cap,
+                            collect_matrix,
+                            &mut local[size],
+                        ) {
+                            failed.store(true, Ordering::Relaxed);
+                            failure
+                                .lock()
+                                .expect("retry failure slot")
+                                .get_or_insert(error);
+                            break;
+                        }
                     }
-                }
-                let mut merged = merged.lock().expect("retry tallies");
-                for (slot, tally) in merged.iter_mut().zip(local) {
-                    *slot = std::mem::take(slot).merge(tally);
-                }
-            });
-        }
-    });
+                    let mut merged = merged.lock().expect("retry tallies");
+                    for (slot, tally) in merged.iter_mut().zip(local) {
+                        *slot = std::mem::take(slot).merge(tally);
+                    }
+                });
+            }
+        });
+    };
+    match pool {
+        Some(p) => p.install(run_workers),
+        None => run_workers(),
+    }
     if let Some(error) = failure.into_inner().expect("retry failure slot") {
         return Err(error);
     }
@@ -1253,11 +1278,17 @@ pub fn run(argv: &[String]) -> R<()> {
         retry_threads.min(thread_count)
     }
     .max(1);
-    let retry_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(retry_threads)
-        .thread_name(|index| format!("qalc-retry-{index}"))
-        .build()
-        .map_err(|error| format!("blam qalc census: cannot build retry pool: {error}"))?;
+    let retry_pool = if retry_threads < thread_count {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(retry_threads)
+                .thread_name(|index| format!("qalc-retry-{index}"))
+                .build()
+                .map_err(|error| format!("blam qalc census: cannot build retry pool: {error}"))?,
+        )
+    } else {
+        None
+    };
     eprintln!(
         "qALC census: sizes {min_n}..={max_n}, invocation p h t, steps={steps}, support={support_cap}, matrix={collect_matrix}, {thread_count} threads, {retry_threads} retry threads"
     );
@@ -1298,7 +1329,7 @@ pub fn run(argv: &[String]) -> R<()> {
     };
     let retry = |deferred: Vec<(usize, DeferredAdmission)>, sizes: usize| -> R<Vec<Tally>> {
         retry_queue(
-            &retry_pool,
+            retry_pool.as_ref(),
             retry_threads,
             deferred,
             sizes,

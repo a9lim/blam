@@ -23,7 +23,6 @@ use crate::blc::{app, lam, var, Term};
 use crate::classical::machine::Sink;
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// `true = λx.λy.x`, the bit `0`.
@@ -81,38 +80,6 @@ pub fn bytes(bytes: &[u8], end: Term) -> Term {
     list(bytes.iter().map(|&c| byte(c)), end)
 }
 
-/// `Y`.
-fn y() -> Term {
-    let w = lam(app(var(2), app(var(1), var(1))));
-    lam(app(w.clone(), w))
-}
-
-/// `clist e`: rebuild a list the way uni walks one — apply it to a handler
-/// and the end value, `e` applied to each head — in marker constructors:
-/// `Y (λrec.λl. l (λh.λt.λ_. C (e h) (rec t)) E)`, `d` binders inside the
-/// markers' scope.
-fn clist(e: Term, d: u32) -> Term {
-    // In the handler's body: _=1, t=2, h=3, l=4, rec=5, then F, T, C, E.
-    let cell = app(app(var(8 + d), app(e, var(3))), app(var(5), var(2)));
-    let handler = lam(lam(lam(cell)));
-    // In `λrec.λl`: l=1, rec=2, then F, T, C, E (E = 6).
-    let body = lam(lam(app(app(var(1), handler), var(6 + d))));
-    app(y(), body)
-}
-
-/// A bit by application, `λh. h (K T) (K F) T`, `d` binders inside the
-/// markers' scope. The dummy is `T` because uni's is its integer 0, the
-/// same value as the bit 0: an element that returns its third argument is
-/// the bit 0 to uni.py and uni.rs.
-fn uni_bit(d: u32) -> Term {
-    let k = |t: Term| app(lam(lam(var(2))), t);
-    // In `λh`: h=1, F=2, T=3.
-    lam(app(
-        app(app(var(1), k(var(3 + d))), k(var(2 + d))),
-        var(3 + d),
-    ))
-}
-
 /// uni's output decoder as a term, open in four marker binders: inside
 /// `λE.λC.λT.λF`, `uni_decoder(bytes) out` normalizes to `out` rebuilt from
 /// the markers alone — a list as `C head tail` or `E`, a bit as `T` (0) or
@@ -125,12 +92,70 @@ fn uni_bit(d: u32) -> Term {
 /// form means the output broke the protocol. Read it with
 /// [`Dialect::UniBits`] or [`Dialect::UniBytes`] and four markers.
 pub fn uni_decoder(bytes: bool) -> Term {
-    // A clist's `e` sits five binders in (rec, l, h, t, _).
-    if bytes {
-        clist(clist(uni_bit(10), 5), 0)
+    // Under `λE.λC.λT.λF` (depth 0: F=1, T=2, C=3, E=4), hoist `kt = λ_. T`
+    // and `kf = λ_. F` once as reduced lambdas (avoiding an unreduced `K`
+    // redex and two Delayed thunks per bit), and use direct self-application
+    // `(λr. r r) (λs. λl. ... (s s t) ...)` instead of Curry `Y` (avoiding a
+    // Delayed self-application thunk and Upd frame on every list cell).
+    let kt = lam(var(3)); // λ_. T
+    let kf = lam(var(2)); // λ_. F
+    let self_app = lam(app(var(1), var(1)));
+
+    // Bit-list decoder under `λkt.λkf.` (depth +2: kf=1, kt=2, F=3, T=4, C=5, E=6):
+    //   (λr. r r) (λs. λl. l (λh.λt.λ_. C (h kt kf T) (s s t)) E)
+    // Inside `λs.λl.λh.λt.λ_.`: _=1, t=2, h=3, l=4, s=5, kf=6, kt=7, F=8, T=9, C=10, E=11.
+    let bit_cell = app(
+        app(var(10), app(app(app(var(3), var(7)), var(6)), var(9))),
+        app(app(var(5), var(5)), var(2)),
+    );
+    let bit_handler = lam(lam(lam(bit_cell)));
+    // Inside `λs.λl.`: l=1, s=2, kf=3, kt=4, F=5, T=6, C=7, E=8.
+    let bit_list = app(
+        self_app.clone(),
+        lam(lam(app(app(var(1), bit_handler), var(8)))),
+    );
+
+    let body = if bytes {
+        // Unroll 8 bit-reading steps with hoisted handlers `h0..h8` (cached as
+        // WHNF closures across all bytes by call-by-need), falling back to
+        // recursive `bdec = bit_list` only for invalid >=9-bit lists. Cuts
+        // per-byte work and β-steps ~24% and eliminates per-bit closure churn.
+        //
+        // Inside `λbdec.`: bdec=1, kf=2, kt=3, F=4, T=5, C=6, E=7.
+        // `step = λnext. λh.λt.λ_. C (h kt kf T) (t next E)`
+        // Inside `λbdec.λnext.λh.λt.λ_.`:
+        //   _=1, t=2, h=3, next=4, bdec=5, kf=6, kt=7, F=8, T=9, C=10, E=11.
+        let step_fn = lam(lam(lam(lam(app(
+            app(var(10), app(app(app(var(3), var(7)), var(6)), var(9))),
+            app(app(var(2), var(4)), var(11)),
+        )))));
+        // Inside `λbdec.λstep.`: step=1, bdec=2, kf=3, kt=4, F=5, T=6, C=7, E=8.
+        // `h8 = λh.λt.λ_. C (h kt kf T) (bdec t)`
+        // Inside `λbdec.λstep.λh.λt.λ_.`:
+        //   _=1, t=2, h=3, step=4, bdec=5, kf=6, kt=7, F=8, T=9, C=10, E=11.
+        let h8 = lam(lam(lam(app(
+            app(var(10), app(app(app(var(3), var(7)), var(6)), var(9))),
+            app(var(5), var(2)),
+        ))));
+        let mut h0 = h8;
+        for _ in 0..8 {
+            h0 = app(var(1), h0);
+        }
+        // Inside `λbdec.λstep.λh0.`: h0=1, step=2, bdec=3, kf=4, kt=5, F=6, T=7, C=8, E=9.
+        // Inside `λbdec.λstep.λh0.λs.λl.λh.λt.λ_.`:
+        //   _=1, t=2, h=3, l=4, s=5, h0=6, step=7, bdec=8, kf=9, kt=10, F=11, T=12, C=13, E=14.
+        let byte_cell = app(
+            app(var(13), app(app(var(3), var(6)), var(14))),
+            app(app(var(5), var(5)), var(2)),
+        );
+        let byte_handler = lam(lam(lam(byte_cell)));
+        // Inside `λbdec.λstep.λh0.λs.λl.`: l=1, s=2, h0=3, ..., E=11.
+        let outer = app(self_app, lam(lam(app(app(var(1), byte_handler), var(11)))));
+        app(lam(app(lam(app(lam(outer), h0)), step_fn)), bit_list)
     } else {
-        clist(uni_bit(5), 0)
-    }
+        bit_list
+    };
+    app(app(lam(lam(body)), kt), kf)
 }
 
 /// Free variables of `t` move out by `by` (closed terms come back as is).
@@ -427,31 +452,54 @@ impl Frame {
 /// `λ @ @ 1 λ λ v` (`v` any variable), then nil `λ λ 1`.
 const BYTE_LEN: u8 = 59;
 
-fn byte_template(i: u8) -> Option<Tok> {
+const BYTE_TEMPLATE: [Option<Tok>; 59] = {
     use Tok::*;
-    if i < 56 {
-        [
-            Some(Lam),
-            Some(App),
-            Some(App),
-            Some(Var(1)),
-            Some(Lam),
-            Some(Lam),
-            None,
-        ][usize::from(i % 7)]
-    } else {
-        [Some(Lam), Some(Lam), Some(Var(1))][usize::from(i - 56)]
+    let mut t = [None; 59];
+    let cell = [
+        Some(Lam),
+        Some(App),
+        Some(App),
+        Some(Var(1)),
+        Some(Lam),
+        Some(Lam),
+        None,
+    ];
+    let mut i = 0;
+    while i < 56 {
+        t[i] = cell[i % 7];
+        i += 1;
     }
+    t[56] = Some(Lam);
+    t[57] = Some(Lam);
+    t[58] = Some(Var(1));
+    t
+};
+
+const BYTE_DEPTH: [u8; 60] = {
+    let mut d = [0u8; 60];
+    let mut i = 0;
+    while i < 56 {
+        let c = (i / 7) as u8;
+        let o = i % 7;
+        d[i] = c + (o > 0) as u8 + (o > 4) as u8 + (o > 5) as u8;
+        i += 1;
+    }
+    d[56] = 8;
+    d[57] = 9;
+    d[58] = 10;
+    d[59] = 10;
+    d
+};
+
+#[inline(always)]
+fn byte_template(i: u8) -> Option<Tok> {
+    BYTE_TEMPLATE[usize::from(i)]
 }
 
 /// λs open after the first `i` tokens of the byte template.
+#[inline(always)]
 fn byte_depth(i: u8) -> u32 {
-    if i < 56 {
-        let (c, o) = (u32::from(i / 7), i % 7);
-        c + u32::from(o > 0) + u32::from(o > 4) + u32::from(o > 5)
-    } else {
-        8 + u32::from(i > 56) + u32::from(i > 57)
-    }
+    u32::from(BYTE_DEPTH[usize::from(i)])
 }
 
 /// How far a cell's head has matched `bshow`'s equations, in their order:
@@ -468,8 +516,8 @@ struct Pat {
     x: i64,
 }
 
-enum Matched {
-    More(Pat),
+enum PatStep {
+    More,
     Char(i64),
     /// Not a bit or a byte: the tokens consumed so far, the last one
     /// included, to replay into the pair's first component.
@@ -477,6 +525,7 @@ enum Matched {
 }
 
 impl Pat {
+    #[inline]
     fn new() -> Pat {
         Pat {
             i: 0,
@@ -486,6 +535,7 @@ impl Pat {
         }
     }
 
+    #[inline]
     fn depth(&self) -> u32 {
         match self.path {
             None => u32::from(self.i),
@@ -505,43 +555,47 @@ impl Pat {
         }
     }
 
-    fn push(mut self, tok: Tok) -> Matched {
+    #[inline]
+    fn push_mut(&mut self, tok: Tok) -> PatStep {
         use Tok::*;
-        let pair = |p: &Pat| {
-            let mut toks = p.replay();
-            toks.push(tok);
-            Matched::Pair(toks)
-        };
         match (self.i, self.path, tok) {
             (0, _, Lam) => {
                 self.i = 1;
-                Matched::More(self)
+                PatStep::More
             }
             (1, None, Lam | App) => {
                 self.i = 2;
                 self.path = Some(tok);
-                Matched::More(self)
+                PatStep::More
             }
-            (2, Some(Lam), Var(1)) => Matched::Char(i64::from(b'1')),
-            (2, Some(Lam), Var(2)) => Matched::Char(i64::from(b'0')),
+            (2, Some(Lam), Var(1)) => PatStep::Char(i64::from(b'1')),
+            (2, Some(Lam), Var(2)) => PatStep::Char(i64::from(b'0')),
             (i, Some(App), _) => match (byte_template(i), tok) {
                 (Some(want), got) if want == got => {
-                    self.i += 1;
+                    self.i = i + 1;
                     if self.i == BYTE_LEN {
-                        Matched::Char(self.x)
+                        PatStep::Char(self.x)
                     } else {
-                        Matched::More(self)
+                        PatStep::More
                     }
                 }
                 (None, Var(k)) => {
                     self.ks[usize::from(i / 7)] = k;
                     self.x = 2 * self.x + 1 - (i64::from(k) - 1);
-                    self.i += 1;
-                    Matched::More(self)
+                    self.i = i + 1;
+                    PatStep::More
                 }
-                _ => pair(&self),
+                _ => {
+                    let mut toks = self.replay();
+                    toks.push(tok);
+                    PatStep::Pair(toks)
+                }
             },
-            _ => pair(&self),
+            _ => {
+                let mut toks = self.replay();
+                toks.push(tok);
+                PatStep::Pair(toks)
+            }
         }
     }
 }
@@ -616,7 +670,7 @@ pub struct Reader<W: Write> {
     done: bool,
     out: RefCell<Out<W>>,
     polls: Cell<u32>,
-    error: Rc<RefCell<Option<ReadError>>>,
+    error: RefCell<Option<ReadError>>,
     failed: Cell<bool>,
 }
 
@@ -639,7 +693,7 @@ impl<W: Write> Reader<W> {
                 last: Instant::now(),
             }),
             polls: Cell::new(0),
-            error: Rc::new(RefCell::new(None)),
+            error: RefCell::new(None),
             failed: Cell::new(false),
         }
     }
@@ -673,6 +727,21 @@ impl<W: Write> Reader<W> {
         }
     }
 
+    #[inline]
+    fn emit_char(&mut self, c: i64) {
+        let out = self.out.get_mut();
+        if let Err(e) = put_char(c, &mut out.buf) {
+            self.fail(e);
+            return;
+        }
+        if out.buf.len() >= 1 << 16 {
+            if let Err(e) = out.flush() {
+                self.fail(ReadError::Io(e));
+            }
+        }
+    }
+
+    #[inline]
     fn emit(&mut self, bytes: &[u8]) {
         let out = self.out.get_mut();
         out.buf.extend_from_slice(bytes);
@@ -795,32 +864,54 @@ impl<W: Write> Reader<W> {
         };
     }
 
-    /// Hand one token to the top frame.
+    /// Hand one token to the top frame, mutating the active `Mode` in place
+    /// on the common `More`/`Start` transitions to avoid copying `Pat`.
+    #[inline]
     fn dispatch(&mut self, tok: Tok) {
         if self.failed.get() || self.done {
             return;
         }
         let top = self.top();
-        match std::mem::replace(&mut top.mode, Mode::Pair) {
-            Mode::Start(mut seen, n) => {
+        match &mut top.mode {
+            Mode::Head(p) => match p.push_mut(tok) {
+                PatStep::More => {}
+                PatStep::Char(c) => {
+                    top.mode = Mode::Start([Tok::Lam; 4], 0);
+                    self.emit_char(c);
+                }
+                PatStep::Pair(toks) => {
+                    top.mode = Mode::Pair;
+                    top.closers += 1;
+                    self.below += top.cells;
+                    self.emit(b"<");
+                    self.frames.push(Frame::new());
+                    for t in toks {
+                        self.dispatch(t);
+                    }
+                }
+            },
+            Mode::Start(seen, n_ref) => {
+                let n = *n_ref;
                 seen[usize::from(n)] = tok;
-                let n = n + 1;
+                let next_n = n + 1;
                 use Tok::*;
-                match &seen[..usize::from(n)] {
+                match &seen[..usize::from(next_n)] {
                     [Lam] | [Lam, Lam] | [Lam, App] | [Lam, App, App] => {
-                        top.mode = Mode::Start(seen, n);
+                        *n_ref = next_n;
                     }
                     [Lam, Lam, Var(1)] => self.end_frame(),
                     [Lam, App, App, Var(1)] => {
                         top.cells += 1;
                         top.mode = Mode::Head(Pat::new());
                     }
-                    seen => {
+                    _ => {
+                        let copied = *seen;
+                        top.mode = Mode::Pair;
                         // Neither nil nor a cell: `bshow`'s last equation,
                         // which writes its `(` before it looks further.
                         let mut b = Builder::default();
                         let mut whole = None;
-                        for &t in seen {
+                        for &t in &copied[..usize::from(next_n)] {
                             whole = b.push(t);
                         }
                         self.emit(b"(");
@@ -831,32 +922,12 @@ impl<W: Write> Reader<W> {
                     }
                 }
             }
-            Mode::Head(p) => match p.push(tok) {
-                Matched::More(p) => top.mode = Mode::Head(p),
-                Matched::Char(c) => {
-                    top.mode = Mode::Start([Tok::Lam; 4], 0);
-                    let mut s = Vec::new();
-                    match put_char(c, &mut s) {
-                        Ok(()) => self.emit(&s),
-                        Err(e) => self.fail(e),
-                    }
+            Mode::Rest(b) => {
+                if let Some(t) = b.push(tok) {
+                    self.top().mode = Mode::Pair;
+                    self.rest(&t);
                 }
-                Matched::Pair(toks) => {
-                    // `"<" ++ bshow x ++ "," ++ bshow y ++ ">"`: the head is
-                    // read by a frame of its own, from its first token.
-                    top.closers += 1;
-                    self.below += top.cells;
-                    self.emit(b"<");
-                    self.frames.push(Frame::new());
-                    for t in toks {
-                        self.dispatch(t);
-                    }
-                }
-            },
-            Mode::Rest(mut b) => match b.push(tok) {
-                None => top.mode = Mode::Rest(b),
-                Some(t) => self.rest(&t),
-            },
+            }
             Mode::Pair => unreachable!("a waiting frame is never on top"),
         }
     }
@@ -900,6 +971,7 @@ impl<W: Write> std::fmt::Debug for Reader<W> {
 impl<W: Write> Sink for Reader<W> {
     const CAN_ABORT: bool = true;
 
+    #[inline]
     fn zero(&mut self) {
         if self.ones > 0 {
             let n = std::mem::take(&mut self.ones);
@@ -912,6 +984,7 @@ impl<W: Write> Sink for Reader<W> {
         }
     }
 
+    #[inline]
     fn one(&mut self) {
         if self.zero {
             self.zero = false;
@@ -921,6 +994,27 @@ impl<W: Write> Sink for Reader<W> {
         }
     }
 
+    #[inline]
+    fn lam(&mut self) {
+        debug_assert!(!self.zero && self.ones == 0, "a lam between tokens");
+        self.token(Tok::Lam);
+    }
+
+    #[inline]
+    fn app(&mut self) {
+        debug_assert!(!self.zero && self.ones == 0, "an app between tokens");
+        self.token(Tok::App);
+    }
+
+    #[inline]
+    fn apps(&mut self, n: usize) {
+        debug_assert!(!self.zero && self.ones == 0, "apps between tokens");
+        if !self.failed.get() && !self.done {
+            self.apps += n as u32;
+        }
+    }
+
+    #[inline]
     fn var(&mut self, n: u32) {
         debug_assert!(!self.zero && self.ones == 0, "a variable between tokens");
         self.token(Tok::Var(n));

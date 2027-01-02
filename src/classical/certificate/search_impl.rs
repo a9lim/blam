@@ -9,8 +9,37 @@
 
 use super::*;
 use crate::blc::Term;
+use crate::classical::escalation::mix;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+
+/// Fast deterministic hasher for `(ITerm, usize)` milestone keys: `ITerm`
+/// writes its pre-mixed 64-bit structural hash, and `usize` folds in arity.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        mix(self.0)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(7) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = self.0.rotate_left(7) ^ n;
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0 = self.0.rotate_left(7) ^ n as u64;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
 
 /// Which certificate class killed a term, with the trusted checker's own
 /// report. Only a `verify*` return builds one of these.
@@ -44,30 +73,111 @@ impl Kill {
 /// Untrusted throughout: every returned `Kill` carries a report a trusted
 /// checker produced, so a bad candidate can only fail to certify.
 pub fn try_kill(t: &Term, b: &CertBudgets) -> Option<Kill> {
+    try_kill_or_hnf(t, b).ok()
+}
+
+/// Pre-trace `A Z →ₕ⁺` once to its first `MetaHead` to route candidates
+/// directly to the matching certificate rung instead of repeating the same
+/// 4,096-step `OPEN` trace across v1, N×HTR erasers, Selector, and PDR.
+/// Untrusted pre-filter: every accepted kill still passes its trusted verifier.
+fn open_route(cand: &Ratchet, b: &CertBudgets) -> Option<OpenRoute> {
+    let mut cur = ITerm::app(ITerm::from_term(&cand.a), ITerm::Meta(0));
+    let mut steps = 0u32;
+    loop {
+        match head_step_i(&cur, b.nodes) {
+            IStep::Did(next, _) => {
+                steps += 1;
+                if steps > b.lemma_steps {
+                    return None;
+                }
+                cur = next;
+            }
+            IStep::MetaHead => {
+                if steps == 0 {
+                    return None;
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let w = ITerm::from_pterm(&cand.w);
+    let z = ITerm::Meta(0);
+    // V1: `(Z Z) W[Z]`
+    if let ITerm::App(x) = &cur {
+        if let ITerm::App(f) = &x.0 {
+            if f.0 == z && f.1 == z && x.1 == w {
+                return Some(OpenRoute::V1);
+            }
+        }
+        // HTR / Selector: `Z W[Z]`
+        if x.0 == z && x.1 == w {
+            return Some(OpenRoute::HtrOrSel);
+        }
+        // PDR: `Z (Z P[Z]) W[Z]`
+        if x.1 == w {
+            if let ITerm::App(f) = &x.0 {
+                if f.0 == z {
+                    if let ITerm::App(p) = &f.1 {
+                        if p.0 == z {
+                            return Some(OpenRoute::Pdr(p.1.to_pterm()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+enum OpenRoute {
+    V1,
+    HtrOrSel,
+    Pdr(PTerm),
+}
+
+/// Like [`try_kill`], but on failure also returns the head normal form if the
+/// discovery trace reached one within `b.steps` / `b.nodes` — saving callers
+/// that descend into HNF spine arguments from re-running the exact same head
+/// trace a second time.
+pub fn try_kill_or_hnf(t: &Term, b: &CertBudgets) -> Result<Kill, Option<PTerm>> {
     let mut found: Option<Kill> = None;
-    discover_stream(t, b.steps, b.nodes, &mut |cand: &Ratchet| {
-        if let Ok(rep) = verify(t, cand, b) {
-            found = Some(Kill::V1(cand.clone(), rep));
-            return true;
-        }
-        // v2: same discovered triple, HeadTowerRatchet obligations.
-        if let Some((htr, rep)) = try_htr(t, cand, b) {
-            found = Some(Kill::Htr(htr, rep));
-            return true;
-        }
-        // v3: same triple, SelectorRatchet obligations.
-        if let Some((sel, rep)) = try_selector(t, cand, b) {
-            found = Some(Kill::Selector(sel, rep));
-            return true;
-        }
-        // v4: same triple, PassengerDiagonalRatchet obligations.
-        if let Some((pdr, rep)) = try_pdr(t, cand, b) {
-            found = Some(Kill::Pdr(pdr, rep));
-            return true;
+    let hnf = discover_stream_inner(t, b.steps, b.nodes, &mut |cand: &Ratchet| {
+        match open_route(cand, b) {
+            Some(OpenRoute::V1) => {
+                if let Ok(rep) = verify(t, cand, b) {
+                    found = Some(Kill::V1(cand.clone(), rep));
+                    return true;
+                }
+            }
+            Some(OpenRoute::HtrOrSel) => {
+                // v2: same discovered triple, HeadTowerRatchet obligations.
+                if let Some((htr, rep)) = try_htr(t, cand, b) {
+                    found = Some(Kill::Htr(htr, rep));
+                    return true;
+                }
+                // v3: same triple, SelectorRatchet obligations.
+                if let Some((sel, rep)) = try_selector(t, cand, b) {
+                    found = Some(Kill::Selector(sel, rep));
+                    return true;
+                }
+            }
+            Some(OpenRoute::Pdr(p)) => {
+                // v4: same triple, PassengerDiagonalRatchet obligations.
+                if let Some((pdr, rep)) = try_pdr_with_p(t, cand, p, b) {
+                    found = Some(Kill::Pdr(pdr, rep));
+                    return true;
+                }
+            }
+            None => {}
         }
         false
-    });
-    found
+    })
+    .1;
+    match found {
+        Some(kill) => Ok(kill),
+        None => Err(hnf),
+    }
 }
 
 /// Collect closed (Meta-free, variable-closed) subterms of `t` with at
@@ -88,6 +198,7 @@ pub(crate) fn closed_subterms(t: &PTerm, max_nodes: u64, out: &mut Vec<PTerm>) {
 
 /// Replace every occurrence of `needle` in `hay` by `Meta` (discovery
 /// aid — untrusted; also used by the `blam cert diag` instrument).
+#[cfg_attr(not(feature = "lab"), allow(dead_code))]
 pub fn generalize(hay: &PTerm, needle: &PTerm) -> PTerm {
     if hay == needle {
         return PTerm::Meta(0);
@@ -123,88 +234,125 @@ pub fn discover(t: &Term, max_steps: u32, max_nodes: u64) -> Option<Ratchet> {
 /// each would otherwise hold a milestone window alive. All policy here is
 /// untrusted — the
 /// checkers alone decide soundness.
+fn generalize_i(hay: &ITerm, needle: &ITerm) -> ITerm {
+    if hay == needle {
+        return ITerm::Meta(0);
+    }
+    if hay.nodes() <= needle.nodes() {
+        return hay.clone();
+    }
+    match hay {
+        ITerm::Var(n) => ITerm::Var(*n),
+        ITerm::Meta(i) => ITerm::Meta(*i),
+        ITerm::Lam(x) => ITerm::lam(generalize_i(&x.0, needle)),
+        ITerm::App(x) => ITerm::app(generalize_i(&x.0, needle), generalize_i(&x.1, needle)),
+    }
+}
+
 pub fn discover_stream(
     t: &Term,
     max_steps: u32,
     max_nodes: u64,
     accept: &mut impl FnMut(&Ratchet) -> bool,
 ) -> Option<Ratchet> {
-    let mut cur = PTerm::from_term(t);
-    let mut size = cur.nodes() as i64;
-    // milestone family (head pattern, spine arity) -> first spine
-    // arguments in trace order (None = family retired after a rejected
-    // proposal). Keying on arity too keeps distinct roles of the same
-    // head apart — the deep family passes through both `A Xₙ` (the
-    // milestones) and `A I Xₘ Xₙ` (rank-step interiors); merged into
-    // one stream, the interiors' small constant first argument destroys
-    // the growing-window invariant.
+    discover_stream_inner(t, max_steps, max_nodes, accept).0
+}
+
+/// Inline 3-slot milestone window (avoids a heap `Vec<ITerm>` per family).
+struct Window {
+    len: u8,
+    items: [Option<ITerm>; 3],
+}
+
+impl Window {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            len: 0,
+            items: [None, None, None],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: ITerm) {
+        if self.len < 3 {
+            self.items[self.len as usize] = Some(x);
+            self.len += 1;
+        } else {
+            self.items[0] = self.items[1].take();
+            self.items[1] = self.items[2].take();
+            self.items[2] = Some(x);
+        }
+    }
+}
+
+/// Core streaming discovery over meta-cached [`ITerm`]. Returns `(Some(cand), None)`
+/// if accepted, `(None, Some(hnf))` if the trace reached head normal form
+/// without acceptance, or `(None, None)` on budget/node exhaustion.
+fn discover_stream_inner(
+    t: &Term,
+    max_steps: u32,
+    max_nodes: u64,
+    accept: &mut impl FnMut(&Ratchet) -> bool,
+) -> (Option<Ratchet>, Option<PTerm>) {
+    let mut state = HeadState::from_iterm(ITerm::from_term(t));
     const MAX_FAMILIES: usize = 4096;
-    let mut milestones: HashMap<(Rc<PTerm>, usize), Option<Vec<PTerm>>> = HashMap::new();
+    let mut milestones: FastMap<(ITerm, usize), Option<Window>> = FastMap::default();
 
     for _ in 0..max_steps {
-        // Milestones may live under leading binders (verify's closedness
-        // gates reject any candidate that captures ambient variables).
-        // The tower rides the FIRST spine argument; trailing args are
-        // carried by lifting (see verify's INIT note) and ignored here.
-        let (_, body) = strip_lams(&cur);
-        if let Some((h, spine_args)) = spine(body) {
-            let x = spine_args[0];
-            // Head-size guard: hashing the head is O(|H|) per state, and
-            // certificate heads are small; skip pathological giants.
-            if matches!(**h, PTerm::Lam(_))
-                && h.nodes() <= 4096
-                && (milestones.len() < MAX_FAMILIES
-                    || milestones.contains_key(&(h.clone(), spine_args.len())))
-            {
-                let entry = milestones
-                    .entry((h.clone(), spine_args.len()))
-                    .or_insert_with(|| Some(Vec::new()));
-                if let Some(args) = entry {
-                    // Only the last three milestones are ever inspected;
-                    // dropping older ones releases their subtree graphs
-                    // (keeping them alive was half the memory bomb).
-                    if args.len() == 3 {
-                        args.remove(0);
-                    }
-                    args.push((**x).clone());
-                    if args.len() >= 3 {
-                        // Sliding window: a term may have a pre-ratchet
-                        // prelude; any later tower point works as C0 (BASE
-                        // is a concrete check, it just runs longer).
-                        let k = args.len();
-                        let (x1, x2, x3) = (&args[k - 3], &args[k - 2], &args[k - 1]);
-                        if x1.nodes() < x2.nodes() && x2.nodes() < x3.nodes() {
-                            let w = generalize(x2, x1);
-                            // real growth (at least one occurrence replaced,
-                            // wrapper is not the bare hole) and one
-                            // consistency probe before offering upward
-                            if w != PTerm::Meta(0) && w.contains_meta() && plug(&w, x2) == *x3 {
-                                if let (Some(a), Some(c0)) = (h.to_term(), x1.to_term()) {
-                                    let cand = Ratchet { a, w, c0 };
-                                    if accept(&cand) {
-                                        return Some(cand);
+        if let Some(x) = state.spine.last() {
+            let h = &state.head;
+            if matches!(h, ITerm::Lam(_)) && h.nodes() <= 4096 {
+                let arity = state.spine.len();
+                let key = (h.clone(), arity);
+                let entry = if milestones.len() < MAX_FAMILIES {
+                    Some(milestones.entry(key).or_insert_with(|| Some(Window::new())))
+                } else {
+                    milestones.get_mut(&key)
+                };
+                if let Some(entry) = entry {
+                    if let Some(win) = entry {
+                        win.push(x.clone());
+                        if win.len == 3 {
+                            let (x1, x2, x3) = (
+                                win.items[0].as_ref().unwrap(),
+                                win.items[1].as_ref().unwrap(),
+                                win.items[2].as_ref().unwrap(),
+                            );
+                            if x1.nodes() < x2.nodes() && x2.nodes() < x3.nodes() {
+                                let w = generalize_i(x2, x1);
+                                if w != ITerm::Meta(0)
+                                    && w.contains_meta()
+                                    && eq_plugged_i(&w, x2, x3)
+                                {
+                                    if let (Some(a), Some(c0)) = (h.to_term(), x1.to_term()) {
+                                        let cand = Ratchet {
+                                            a,
+                                            w: w.to_pterm(),
+                                            c0,
+                                        };
+                                        if accept(&cand) {
+                                            return (Some(cand), None);
+                                        }
                                     }
+                                    *entry = None;
                                 }
-                                // rejected: retire this family
-                                *entry = None;
                             }
                         }
                     }
                 }
             }
         }
-        if size > max_nodes as i64 {
-            return None;
+        if state.total_nodes() > max_nodes {
+            return (None, None);
         }
-        cur = match head_step(&cur, max_nodes) {
-            Step::Did(next, d) => {
-                size += d;
-                next
-            }
-            _ => return None,
-        };
+        match state.step(max_nodes) {
+            HeadStep::Did => {}
+            HeadStep::Nf => return (None, Some(state.to_pterm())),
+            HeadStep::MetaHead | HeadStep::TooBig => return (None, None),
+        }
     }
-    None
+    (None, None)
 }
 
 /// Peel a witnessed tower argument down to the true bottom: what discovery
@@ -254,8 +402,11 @@ pub fn try_htr(t: &Term, cert: &Ratchet, b: &CertBudgets) -> Option<(HeadTowerRa
             c0: c0.clone(),
             i,
         };
-        if let Ok(rep) = verify_htr(t, &htr, b) {
-            return Some((htr, rep));
+        match verify_htr(t, &htr, b) {
+            Ok(rep) => return Some((htr, rep)),
+            // BASE, OPEN, and shape failures do not depend on `i`.
+            Err(HtrFail::Base(_) | HtrFail::Open(_) | HtrFail::Shape(_)) => break,
+            Err(_) => {}
         }
     }
     None
@@ -272,25 +423,25 @@ pub fn try_selector(
     b: &CertBudgets,
 ) -> Option<(SelectorRatchet, SelReport)> {
     // FAN trace to the first opaque-head state.
-    let mut cur = papp(cand.w.clone(), PTerm::Meta(1));
+    let mut cur = ITerm::app(ITerm::from_pterm(&cand.w), ITerm::Meta(1));
     let mut fuel = b.lemma_steps;
     loop {
-        match head_step(&cur, b.nodes) {
-            Step::Did(next, _) => {
+        match head_step_i(&cur, b.nodes) {
+            IStep::Did(next, _) => {
                 cur = next;
                 if fuel == 0 {
                     return None;
                 }
                 fuel -= 1;
             }
-            Step::MetaHead => break,
+            IStep::MetaHead => break,
             _ => return None,
         }
     }
     // Endpoint must be Q P Q; extract P.
     let p = match &cur {
-        PTerm::App(qp, q2) if **q2 == PTerm::Meta(1) => match &**qp {
-            PTerm::App(q1, p) if **q1 == PTerm::Meta(1) => (**p).clone(),
+        ITerm::App(x) if x.1 == ITerm::Meta(1) => match &x.0 {
+            ITerm::App(y) if y.0 == ITerm::Meta(1) => y.1.to_pterm(),
             _ => return None,
         },
         _ => return None,
@@ -317,27 +468,27 @@ pub fn try_pdr(
     b: &CertBudgets,
 ) -> Option<(PassengerDiagonalRatchet, PdrReport)> {
     // OPEN trace to the first opaque-head state.
-    let mut cur = papp(PTerm::from_term(&cand.a), PTerm::Meta(0));
+    let mut cur = ITerm::app(ITerm::from_term(&cand.a), ITerm::Meta(0));
     let mut fuel = b.lemma_steps;
     loop {
-        match head_step(&cur, b.nodes) {
-            Step::Did(next, _) => {
+        match head_step_i(&cur, b.nodes) {
+            IStep::Did(next, _) => {
                 cur = next;
                 if fuel == 0 {
                     return None;
                 }
                 fuel -= 1;
             }
-            Step::MetaHead => break,
+            IStep::MetaHead => break,
             _ => return None,
         }
     }
     // Endpoint must be Z (Z P[Z]) W'; extract P (the verifier's OPEN
     // re-check pins W' to the certificate's own W, so no gate here).
     let p = match &cur {
-        PTerm::App(zp, _w2) => match &**zp {
-            PTerm::App(z1, zp2) if **z1 == PTerm::Meta(0) => match &**zp2 {
-                PTerm::App(z2, p) if **z2 == PTerm::Meta(0) => (**p).clone(),
+        ITerm::App(x) => match &x.0 {
+            ITerm::App(y) if y.0 == ITerm::Meta(0) => match &y.1 {
+                ITerm::App(z) if z.0 == ITerm::Meta(0) => z.1.to_pterm(),
                 _ => return None,
             },
             _ => return None,
@@ -345,6 +496,15 @@ pub fn try_pdr(
         _ => return None,
     };
     // Peel the discovered base to the tower bottom.
+    try_pdr_with_p(t, cand, p, b)
+}
+
+fn try_pdr_with_p(
+    t: &Term,
+    cand: &Ratchet,
+    p: PTerm,
+    b: &CertBudgets,
+) -> Option<(PassengerDiagonalRatchet, PdrReport)> {
     let c0 = peel_to_bottom(&cand.w, &PTerm::from_term(&cand.c0)).to_term()?;
     let cert = PassengerDiagonalRatchet {
         a: cand.a.clone(),

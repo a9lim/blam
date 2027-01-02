@@ -91,6 +91,17 @@ pub struct Core {
     /// own, but may share a let with an identical closed subterm (the way
     /// Tromp's universal machine shares `dbl`).
     heads: Vec<u32>,
+    /// Number of core binders (variable names are `0..next_name`).
+    next_name: u32,
+    /// Core node id of `CN::Lam(x, _)` for each core binder `x`.
+    binder: Vec<u32>,
+    /// Precomputed bit size of each subtree `n` excluding the outer-depth part
+    /// of its free variable occurrences (`cur_depth - 1 - depth_of[x]`).
+    base_size: Vec<u32>,
+    /// Flat `(var_name, count)` free-variable lists per core node `n`.
+    fv_data: Vec<(u32, u16)>,
+    fv_off: Vec<u32>,
+    fv_len: Vec<u16>,
 }
 
 impl Core {
@@ -102,12 +113,23 @@ impl Core {
             tout: Vec::new(),
             root: 0,
             heads: Vec::new(),
+            next_name: 0,
+            binder: Vec::new(),
+            base_size: Vec::new(),
+            fv_data: Vec::new(),
+            fv_off: Vec::new(),
+            fv_len: Vec::new(),
         };
         let mut names: Vec<u32> = Vec::new();
         let mut next_name = 0u32;
         c.root = c.push_term(t, &mut names, &mut next_name);
         assert!(next_name < LETBASE, "core has too many binders");
+        c.next_name = next_name;
+        c.binder = vec![NONE; next_name as usize];
         for i in 0..c.node.len() {
+            if let CN::Lam(v, _) = c.node[i] {
+                c.binder[v as usize] = i as u32;
+            }
             if let CN::App(f, x) = c.node[i] {
                 if let (CN::Lam(v, b), CN::Lam(..)) = (c.node[f as usize], c.node[x as usize]) {
                     if let CN::App(p, q) = c.node[b as usize] {
@@ -134,7 +156,63 @@ impl Core {
         c.tout = vec![0; c.node.len()];
         let mut clock = 0;
         c.euler(c.root, &mut clock);
+
+        // Precompute `base_size` and `free_vars` bottom-up (`push_term` is post-order).
+        let n_nodes = c.node.len();
+        c.base_size = vec![0; n_nodes];
+        c.fv_off = vec![0; n_nodes];
+        c.fv_len = vec![0; n_nodes];
+        let mut tmp: Vec<(u32, u16)> = Vec::new();
+        for i in 0..n_nodes {
+            tmp.clear();
+            let base = match c.node[i] {
+                CN::Var(x) => {
+                    tmp.push((x, 1));
+                    2
+                }
+                CN::Lam(x, b) => {
+                    let bu = b as usize;
+                    let mut sz = 2 + c.base_size[bu];
+                    let off = c.fv_off[bu] as usize;
+                    let len = c.fv_len[bu] as usize;
+                    for &(y, cnt) in &c.fv_data[off..off + len] {
+                        if y != x {
+                            sz += u32::from(cnt);
+                            tmp.push((y, cnt));
+                        }
+                    }
+                    sz
+                }
+                CN::App(f, x) => {
+                    let (fu, xu) = (f as usize, x as usize);
+                    let sz = 2 + c.base_size[fu] + c.base_size[xu];
+                    let foff = c.fv_off[fu] as usize;
+                    let flen = c.fv_len[fu] as usize;
+                    tmp.extend_from_slice(&c.fv_data[foff..foff + flen]);
+                    let xoff = c.fv_off[xu] as usize;
+                    let xlen = c.fv_len[xu] as usize;
+                    for &(y, cnt) in &c.fv_data[xoff..xoff + xlen] {
+                        if let Some(e) = tmp.iter_mut().find(|e| e.0 == y) {
+                            e.1 += cnt;
+                        } else {
+                            tmp.push((y, cnt));
+                        }
+                    }
+                    sz
+                }
+            };
+            c.base_size[i] = base;
+            c.fv_off[i] = c.fv_data.len() as u32;
+            c.fv_len[i] = tmp.len() as u16;
+            c.fv_data.extend_from_slice(&tmp);
+        }
         c
+    }
+
+    #[inline]
+    fn free_vars(&self, n: usize) -> &[(u32, u16)] {
+        let off = self.fv_off[n] as usize;
+        &self.fv_data[off..off + self.fv_len[n] as usize]
     }
 
     fn push_term(&mut self, t: &T, names: &mut Vec<u32>, next: &mut u32) -> u32 {
@@ -300,27 +378,42 @@ enum RN {
     Lam(u32, u32),
     App(u32, u32),
     Use(u8),
-    Let(u8, u32, u32),
+    Let(u8, u32),
+    /// Cut-free core subtree collapsed into a single leaf for fast layout & measurement.
+    Opaque(u32),
 }
 
 /// Per-thread scratch for rendering one configuration.
 pub struct Renderer<'c> {
     core: &'c Core,
     cuts: &'c [Cut],
-    sel: Vec<usize>,
+    sel: [usize; MAXK],
+    sel_len: usize,
     /// (at-node, slot); slots at one node nest in this order, outermost first.
-    lets: Vec<(u32, u8)>,
+    lets: [(u32, u8); MAXK],
+    lets_len: usize,
+    /// O(1) lookup tables indexed by core node id, cleared after each `build`.
+    use_slot: Vec<u8>,
+    let_count: Vec<u8>,
+    /// Generation-tagged mark of core nodes that contain an active `use` or `at`.
+    touched: Vec<u32>,
+    touched_gen: u32,
+    built: u32,
     rn: Vec<RN>,
     rpar: Vec<(u32, bool)>,
-    uses_of: Vec<Vec<u32>>,
+    uses_of: [Vec<u32>; MAXK],
     /// Each slot's parameters with their reference counts, in first-need
     /// order (a handful per slot, so a list beats a map).
-    params: Vec<Vec<(u32, u16)>>,
-    order: Vec<Vec<u32>>,
+    params: [Vec<(u32, u16)>; MAXK],
+    peeled: Vec<u32>,
+    order: [Vec<u32>; MAXK],
     body: [u32; MAXK],
     arg: [u32; MAXK],
     bound: [usize; MAXK],
-    work: Vec<(u32, u32)>,
+    work: Vec<(u32, u32, u16)>,
+    /// O(1) name -> binder stack depth table used by `measure()`.
+    depth_of: Vec<u32>,
+    /// Binder stack used by `emit()`.
     stack: Vec<u32>,
 }
 
@@ -329,24 +422,35 @@ pub struct Invalid;
 
 impl<'c> Renderer<'c> {
     pub fn new(core: &'c Core, cuts: &'c [Cut]) -> Self {
+        let n_nodes = core.node.len();
         Renderer {
             core,
             cuts,
-            sel: Vec::new(),
-            lets: Vec::new(),
-            rn: Vec::new(),
-            rpar: Vec::new(),
-            uses_of: vec![Vec::new(); MAXK],
-            params: vec![Vec::new(); MAXK],
-            order: vec![Vec::new(); MAXK],
+            sel: [0; MAXK],
+            sel_len: 0,
+            lets: [(0, 0); MAXK],
+            lets_len: 0,
+            use_slot: vec![u8::MAX; n_nodes],
+            let_count: vec![0; n_nodes],
+            touched: vec![0; n_nodes],
+            touched_gen: 0,
+            built: 0,
+            rn: Vec::with_capacity(n_nodes + 2 * MAXK),
+            rpar: Vec::with_capacity(n_nodes + 2 * MAXK),
+            uses_of: std::array::from_fn(|_| Vec::new()),
+            params: std::array::from_fn(|_| Vec::new()),
+            peeled: Vec::new(),
+            order: std::array::from_fn(|_| Vec::new()),
             body: [NONE; MAXK],
             arg: [NONE; MAXK],
             bound: [0; MAXK],
-            work: Vec::new(),
-            stack: Vec::new(),
+            work: Vec::with_capacity(n_nodes),
+            depth_of: vec![0; core.next_name as usize + MAXK],
+            stack: Vec::with_capacity(64),
         }
     }
 
+    #[inline]
     fn cut(&self, s: u8) -> &'c Cut {
         &self.cuts[self.sel[s as usize]]
     }
@@ -354,7 +458,7 @@ impl<'c> Renderer<'c> {
     /// Structural validity that does not depend on rendering.
     fn precheck(&self) -> bool {
         let core = self.core;
-        let k = self.sel.len();
+        let k = self.sel_len;
         for s in 0..k {
             let c = self.cut(s as u8);
             for t in 0..k {
@@ -379,38 +483,88 @@ impl<'c> Renderer<'c> {
         true
     }
 
-    fn use_at(&self, n: u32) -> Option<u8> {
-        (0..self.sel.len() as u8).find(|&s| self.cut(s).uses.contains(&n))
-    }
-
+    #[inline]
     fn push(&mut self, r: RN) -> u32 {
+        let id = self.rn.len() as u32;
         self.rn.push(r);
-        (self.rn.len() - 1) as u32
+        self.rpar.push((NONE, false));
+        id
     }
 
-    fn build(&mut self, n: u32, arg_root: bool) -> u32 {
+    fn build(&mut self, n: u32, arg_root: bool, in_arg_eta: bool, cur_arg_core: u32) -> u32 {
+        let nu = n as usize;
         if !arg_root {
-            if let Some(s) = self.use_at(n) {
-                return self.push(RN::Use(s));
+            let s = self.use_slot[nu];
+            if s != u8::MAX {
+                let id = self.push(RN::Use(s));
+                self.uses_of[s as usize].push(id);
+                self.work.push((LETBASE + s as u32, id, 1));
+                return id;
             }
         }
-        let mut r = match self.core.node[n as usize] {
-            CN::Var(x) => self.push(RN::Var(x)),
+        let is_touched = self.touched[nu] == self.touched_gen;
+        let cn = self.core.node[nu];
+        // Collapse any untouched non-Var subtree unless it lies on the trailing
+        // `App(_, Var)` η-spine of a let argument.
+        if !is_touched
+            && !matches!(cn, CN::Var(_))
+            && !(in_arg_eta
+                && matches!(cn, CN::App(_, x) if matches!(self.core.node[x as usize], CN::Var(_))))
+        {
+            let id = self.push(RN::Opaque(n));
+            if cur_arg_core != NONE {
+                for &(x, cnt) in self.core.free_vars(nu) {
+                    if !self.core.within(self.core.binder[x as usize], cur_arg_core) {
+                        self.work.push((x, id, cnt));
+                    }
+                }
+            }
+            return id;
+        }
+        let mut r = match cn {
+            CN::Var(x) => {
+                let id = self.push(RN::Var(x));
+                if cur_arg_core != NONE
+                    && !self.core.within(self.core.binder[x as usize], cur_arg_core)
+                {
+                    self.work.push((x, id, 1));
+                }
+                id
+            }
             CN::Lam(x, b) => {
-                let rb = self.build(b, false);
-                self.push(RN::Lam(x, rb))
+                let rb = self.build(b, false, false, cur_arg_core);
+                let id = self.push(RN::Lam(x, rb));
+                self.rpar[rb as usize] = (id, false);
+                id
             }
             CN::App(f, x) => {
-                let rf = self.build(f, false);
-                let rx = self.build(x, false);
-                self.push(RN::App(rf, rx))
+                let keep_eta = in_arg_eta && matches!(self.core.node[x as usize], CN::Var(_));
+                let rf = self.build(f, false, keep_eta, cur_arg_core);
+                let rx = self.build(x, false, false, cur_arg_core);
+                let id = self.push(RN::App(rf, rx));
+                self.rpar[rf as usize] = (id, false);
+                self.rpar[rx as usize] = (id, false);
+                id
             }
         };
-        if self.lets.iter().any(|l| l.0 == n) {
-            let here: Vec<u8> = self.lets.iter().filter(|l| l.0 == n).map(|l| l.1).collect();
-            for &s in here.iter().rev() {
-                let arg = self.build(self.cut(s).uses[0], true);
-                r = self.push(RN::Let(s, r, arg));
+        if self.let_count[nu] != 0 {
+            let mut here = [0u8; MAXK];
+            let mut nh = 0usize;
+            for &(at, s) in &self.lets[..self.lets_len] {
+                if at == n {
+                    here[nh] = s;
+                    nh += 1;
+                }
+            }
+            for &s in here[..nh].iter().rev() {
+                let u0 = self.cut(s).uses[0];
+                let arg = self.build(u0, true, true, u0);
+                self.built |= 1 << s;
+                let id = self.push(RN::Let(s, r));
+                self.rpar[r as usize] = (id, false);
+                self.rpar[arg as usize] = (id, true);
+                self.arg[s as usize] = arg;
+                r = id;
             }
         }
         r
@@ -419,108 +573,126 @@ impl<'c> Renderer<'c> {
     /// Render the selected cuts with the given let order; returns the exact
     /// bit size.
     pub fn size(&mut self, sel: &[usize], let_order: &[(u32, u8)]) -> Result<u32, Invalid> {
-        let root = self.layout(sel, let_order)?;
-        self.stack.clear();
-        Ok(self.measure(root))
+        self.size_inner(sel, let_order, false)
+    }
+
+    fn size_checked(&mut self, sel: &[usize], let_order: &[(u32, u8)]) -> Result<u32, Invalid> {
+        self.size_inner(sel, let_order, true)
+    }
+
+    fn size_inner(
+        &mut self,
+        sel: &[usize],
+        let_order: &[(u32, u8)],
+        skip_precheck: bool,
+    ) -> Result<u32, Invalid> {
+        let root = self.layout(sel, let_order, skip_precheck)?;
+        Ok(self.measure(root, 0))
     }
 
     pub fn term(&mut self, sel: &[usize], let_order: &[(u32, u8)]) -> Result<T, Invalid> {
-        let root = self.layout(sel, let_order)?;
+        let root = self.layout(sel, let_order, false)?;
         self.stack.clear();
         Ok(self.emit(root))
     }
 
-    fn layout(&mut self, sel: &[usize], let_order: &[(u32, u8)]) -> Result<u32, Invalid> {
-        assert!(sel.len() <= MAXK);
-        self.sel.clear();
-        self.sel.extend_from_slice(sel);
-        if !self.precheck() {
-            return Err(Invalid);
+    #[inline]
+    fn mark_ancestors(&mut self, mut p: u32, gen: u32) {
+        while p != NONE && self.touched[p as usize] != gen {
+            self.touched[p as usize] = gen;
+            p = self.core.parent[p as usize];
         }
-        self.lets.clear();
-        self.lets.extend_from_slice(let_order);
-        self.rn.clear();
-        let root = self.build(self.core.root, false);
+    }
+
+    fn layout(
+        &mut self,
+        sel: &[usize],
+        let_order: &[(u32, u8)],
+        skip_precheck: bool,
+    ) -> Result<u32, Invalid> {
         let k = sel.len();
-        let mut built = 0u32;
-        for r in &self.rn {
-            if let RN::Let(s, ..) = r {
-                built |= 1 << s;
-            }
-        }
-        if built.count_ones() as usize != k {
+        assert!(k <= MAXK);
+        self.sel[..k].copy_from_slice(sel);
+        self.sel_len = k;
+        if !skip_precheck && !self.precheck() {
             return Err(Invalid);
         }
-        // parents
-        self.rpar.clear();
-        self.rpar.resize(self.rn.len(), (NONE, false));
-        for i in 0..self.rn.len() {
-            let me = i as u32;
-            match self.rn[i] {
-                RN::Lam(_, b) => self.rpar[b as usize] = (me, false),
-                RN::App(f, x) => {
-                    self.rpar[f as usize] = (me, false);
-                    self.rpar[x as usize] = (me, false);
-                }
-                RN::Let(_, b, x) => {
-                    self.rpar[b as usize] = (me, false);
-                    self.rpar[x as usize] = (me, true);
-                }
-                _ => {}
-            }
+        let ll = let_order.len();
+        assert!(ll <= MAXK);
+        self.lets[..ll].copy_from_slice(let_order);
+        self.lets_len = ll;
+
+        self.touched_gen = self.touched_gen.wrapping_add(1);
+        if self.touched_gen == 0 {
+            self.touched.fill(0);
+            self.touched_gen = 1;
         }
+        let gen = self.touched_gen;
+
+        // Populate O(1) lookup arrays and ancestor marks for `build`.
         for s in 0..k {
+            let c = &self.cuts[sel[s]];
+            for &u in &c.uses {
+                self.use_slot[u as usize] = s as u8;
+                self.mark_ancestors(u, gen);
+            }
+            self.let_count[c.at as usize] += 1;
+            self.mark_ancestors(c.at, gen);
             self.uses_of[s].clear();
             self.params[s].clear();
         }
-        for i in 0..self.rn.len() {
-            if let RN::Use(s) = self.rn[i] {
-                self.uses_of[s as usize].push(i as u32);
-            }
-        }
+        self.rn.clear();
+        self.rpar.clear();
         self.work.clear();
-        for i in 0..self.rn.len() {
-            match self.rn[i] {
-                RN::Var(x) => self.work.push((x, i as u32)),
-                RN::Use(s) => self.work.push((LETBASE + s as u32, i as u32)),
-                _ => {}
+        self.built = 0;
+        let root = self.build(self.core.root, false, false, NONE);
+        for s in 0..k {
+            let c = &self.cuts[sel[s]];
+            for &u in &c.uses {
+                self.use_slot[u as usize] = u8::MAX;
             }
+            self.let_count[c.at as usize] = 0;
         }
-        while let Some((x, q)) = self.work.pop() {
-            self.need(x, q)?;
+
+        if self.built.count_ones() as usize != k {
+            return Err(Invalid);
+        }
+
+        while let Some((x, q, cnt)) = self.work.pop() {
+            self.need(x, q, cnt)?;
         }
         // parameter order: η-peel trailing parameters, then least-used outermost
-        for i in 0..self.rn.len() {
-            if let RN::Let(t, _, x) = self.rn[i] {
-                self.arg[t as usize] = x;
-            }
-        }
         for s in 0..k {
-            let mut left = self.params[s].clone();
-            let mut peeled = Vec::new();
+            self.peeled.clear();
             let mut node = self.arg[s];
             while let RN::App(f, x) = self.rn[node as usize] {
                 match self.rn[x as usize] {
-                    RN::Var(y) if left.iter().any(|&(p, c)| p == y && c == 1) => {
-                        left.retain(|&(p, _)| p != y);
-                        peeled.push(y);
-                        node = f;
+                    RN::Var(y) => {
+                        if let Some(pos) =
+                            self.params[s].iter().position(|&(p, c)| p == y && c == 1)
+                        {
+                            self.params[s].swap_remove(pos);
+                            self.peeled.push(y);
+                            node = f;
+                        } else {
+                            break;
+                        }
                     }
                     _ => break,
                 }
             }
-            left.sort_by_key(|&(y, c)| (c, y));
-            let mut order: Vec<u32> = left.iter().map(|&(y, _)| y).collect();
-            self.bound[s] = order.len();
-            order.extend(peeled.iter().rev());
-            self.order[s] = order;
+            self.params[s].sort_unstable_by_key(|&(y, c)| (c, y));
+            self.order[s].clear();
+            self.order[s].extend(self.params[s].iter().map(|&(y, _)| y));
+            self.bound[s] = self.order[s].len();
+            self.order[s].extend(self.peeled.iter().rev().copied());
             self.body[s] = node;
         }
         Ok(root)
     }
 
-    /// Resolve a reference to `x` at rendered node `q`.
-    fn need(&mut self, x: u32, q: u32) -> Result<(), Invalid> {
+    /// Resolve `cnt` references to `x` at rendered node `q`.
+    fn need(&mut self, x: u32, q: u32, cnt: u16) -> Result<(), Invalid> {
         let mut cur = q;
         let mut outer: Option<u8> = None;
         loop {
@@ -536,7 +708,7 @@ impl<'c> Renderer<'c> {
                     }
                     if via_arg {
                         if let Some(e) = self.params[s as usize].iter_mut().find(|e| e.0 == x) {
-                            e.1 += 1;
+                            e.1 += cnt;
                             return Ok(());
                         }
                         outer = Some(s);
@@ -548,15 +720,24 @@ impl<'c> Renderer<'c> {
         }
         let s = outer.ok_or(Invalid)? as usize;
         if let Some(e) = self.params[s].iter_mut().find(|e| e.0 == x) {
-            e.1 += 1;
+            e.1 += cnt;
         } else {
-            self.params[s].push((x, 1));
+            self.params[s].push((x, cnt));
             for i in 0..self.uses_of[s].len() {
                 let u = self.uses_of[s][i];
-                self.work.push((x, u));
+                self.work.push((x, u, 1));
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn name_slot(&self, x: u32) -> usize {
+        if x < LETBASE {
+            x as usize
+        } else {
+            self.core.next_name as usize + (x - LETBASE) as usize
+        }
     }
 
     fn idx(&self, x: u32) -> u32 {
@@ -568,37 +749,85 @@ impl<'c> Renderer<'c> {
         (self.stack.len() - 1 - pos) as u32
     }
 
-    fn measure(&mut self, r: u32) -> u32 {
+    fn measure(&mut self, r: u32, depth: u32) -> u32 {
         match self.rn[r as usize] {
-            RN::Var(x) => 2 + self.idx(x),
+            RN::Var(x) => 2 + (depth - 1 - self.depth_of[self.name_slot(x)]),
+            RN::Opaque(n) => {
+                let nu = n as usize;
+                let mut total = self.core.base_size[nu];
+                for &(x, cnt) in self.core.free_vars(nu) {
+                    total += u32::from(cnt) * (depth - 1 - self.depth_of[x as usize]);
+                }
+                total
+            }
             RN::Lam(x, b) => {
-                self.stack.push(x);
-                let n = 2 + self.measure(b);
-                self.stack.pop();
+                let slot = x as usize;
+                let prev = self.depth_of[slot];
+                self.depth_of[slot] = depth;
+                let n = 2 + self.measure(b, depth + 1);
+                self.depth_of[slot] = prev;
                 n
             }
-            RN::App(f, x) => 2 + self.measure(f) + self.measure(x),
+            RN::App(f, x) => 2 + self.measure(f, depth) + self.measure(x, depth),
             RN::Use(s) => {
-                let mut n = 2 + self.idx(LETBASE + s as u32);
-                for i in 0..self.order[s as usize].len() {
-                    n += 4 + self.idx(self.order[s as usize][i]);
+                let mut n =
+                    2 + (depth - 1 - self.depth_of[self.core.next_name as usize + s as usize]);
+                let ord_len = self.order[s as usize].len();
+                for i in 0..ord_len {
+                    let y = self.order[s as usize][i];
+                    n += 4 + (depth - 1 - self.depth_of[self.name_slot(y)]);
                 }
                 n
             }
-            RN::Let(s, b, _) => {
+            RN::Let(s, b) => {
                 let su = s as usize;
-                self.stack.push(LETBASE + s as u32);
-                let mut n = 4 + self.measure(b);
-                self.stack.pop();
+                let lslot = self.core.next_name as usize + su;
+                let prev_l = self.depth_of[lslot];
+                self.depth_of[lslot] = depth;
+                let mut n = 4 + self.measure(b, depth + 1);
+                self.depth_of[lslot] = prev_l;
                 let m = self.bound[su];
-                for i in 0..m {
-                    self.stack.push(self.order[su][i]);
-                }
-                n += 2 * m as u32 + self.measure(self.body[su]);
-                for _ in 0..m {
-                    self.stack.pop();
+                if m == 0 {
+                    n += self.measure(self.body[su], depth);
+                } else {
+                    let mut saved = [(0usize, 0u32); 32];
+                    let mut heap_saved: Vec<(usize, u32)> = Vec::new();
+                    for i in 0..m {
+                        let slot = self.name_slot(self.order[su][i]);
+                        let prev = self.depth_of[slot];
+                        if i < 32 {
+                            saved[i] = (slot, prev);
+                        } else {
+                            heap_saved.push((slot, prev));
+                        }
+                        self.depth_of[slot] = depth + i as u32;
+                    }
+                    n += 2 * m as u32 + self.measure(self.body[su], depth + m as u32);
+                    for &(slot, prev) in heap_saved.iter().rev() {
+                        self.depth_of[slot] = prev;
+                    }
+                    for &(slot, prev) in saved[..m.min(32)].iter().rev() {
+                        self.depth_of[slot] = prev;
+                    }
                 }
                 n
+            }
+        }
+    }
+
+    fn emit_core(&mut self, n: u32) -> T {
+        use super::term::{a, l, v};
+        match self.core.node[n as usize] {
+            CN::Var(x) => v(self.idx(x)),
+            CN::Lam(x, b) => {
+                self.stack.push(x);
+                let t = l(self.emit_core(b));
+                self.stack.pop();
+                t
+            }
+            CN::App(f, x) => {
+                let f = self.emit_core(f);
+                a(f, self.emit_core(x))
             }
         }
     }
@@ -607,6 +836,7 @@ impl<'c> Renderer<'c> {
         use super::term::{a, l, v};
         match self.rn[r as usize] {
             RN::Var(x) => v(self.idx(x)),
+            RN::Opaque(n) => self.emit_core(n),
             RN::Lam(x, b) => {
                 self.stack.push(x);
                 let t = l(self.emit(b));
@@ -624,7 +854,7 @@ impl<'c> Renderer<'c> {
                 }
                 t
             }
-            RN::Let(s, b, _) => {
+            RN::Let(s, b) => {
                 let su = s as usize;
                 self.stack.push(LETBASE + s as u32);
                 let body = l(self.emit(b));
@@ -644,52 +874,206 @@ impl<'c> Renderer<'c> {
     }
 }
 
-/// Every nesting order of the lets that share a node.
-fn let_orders(cuts: &[Cut], sel: &[usize]) -> Vec<Vec<(u32, u8)>> {
-    let mut by_node: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-    for (s, &c) in sel.iter().enumerate() {
-        by_node.entry(cuts[c].at).or_default().push(s as u8);
+/// Visit every nesting order of the lets that share a node, in exact
+/// lexicographic-by-node / swap-permutation order, without heap allocation.
+fn for_each_let_order(cuts: &[Cut], sel: &[usize], f: &mut impl FnMut(&[(u32, u8)])) {
+    let k = sel.len();
+    debug_assert!(k <= MAXK);
+    if k == 0 {
+        f(&[]);
+        return;
     }
-    let mut out: Vec<Vec<(u32, u8)>> = vec![Vec::new()];
-    for (n, slots) in by_node {
-        let mut perms = Vec::new();
-        permute(&mut slots.clone(), 0, &mut perms);
-        let mut next = Vec::new();
-        for base in &out {
-            for p in &perms {
-                let mut b = base.clone();
-                b.extend(p.iter().map(|&s| (n, s)));
-                next.push(b);
-            }
+    let mut buf = [(0u32, 0u8); MAXK];
+    for s in 0..k {
+        buf[s] = (cuts[sel[s]].at, s as u8);
+    }
+    // Stable insertion sort by `at` node so slots sharing a node stay in ascending `s` order.
+    for i in 1..k {
+        let key = buf[i];
+        let mut j = i;
+        while j > 0 && buf[j - 1].0 > key.0 {
+            buf[j] = buf[j - 1];
+            j -= 1;
         }
-        out = next;
+        buf[j] = key;
     }
+    let mut runs = [(0usize, 0usize); MAXK];
+    let mut nruns = 0usize;
+    let mut i = 0;
+    while i < k {
+        let mut end = i + 1;
+        while end < k && buf[end].0 == buf[i].0 {
+            end += 1;
+        }
+        if end - i > 1 {
+            runs[nruns] = (i, end);
+            nruns += 1;
+        }
+        i = end;
+    }
+    if nruns == 0 {
+        f(&buf[..k]);
+        return;
+    }
+    fn perm_runs(
+        buf: &mut [(u32, u8)],
+        runs: &[(usize, usize)],
+        r: usize,
+        i: usize,
+        f: &mut impl FnMut(&[(u32, u8)]),
+    ) {
+        if r == runs.len() {
+            f(buf);
+            return;
+        }
+        let (_, end) = runs[r];
+        if i == end {
+            let next_start = if r + 1 < runs.len() { runs[r + 1].0 } else { 0 };
+            perm_runs(buf, runs, r + 1, next_start, f);
+            return;
+        }
+        for j in i..end {
+            buf.swap(i, j);
+            perm_runs(buf, runs, r, i + 1, f);
+            buf.swap(i, j);
+        }
+    }
+    perm_runs(&mut buf[..k], &runs[..nruns], 0, runs[0].0, f);
+}
+
+#[cfg(test)]
+fn let_orders(cuts: &[Cut], sel: &[usize]) -> Vec<Vec<(u32, u8)>> {
+    let mut out = Vec::new();
+    for_each_let_order(cuts, sel, &mut |order| out.push(order.to_vec()));
     out
 }
 
-fn permute(v: &mut Vec<u8>, i: usize, out: &mut Vec<Vec<u8>>) {
-    if i == v.len() {
-        out.push(v.clone());
-        return;
-    }
-    for j in i..v.len() {
-        v.swap(i, j);
-        permute(v, i + 1, out);
-        v.swap(i, j);
+/// Best size of one configuration over its let orders (stack-allocated order).
+fn best_inline(
+    r: &mut Renderer,
+    cuts: &[Cut],
+    sel: &[usize],
+    skip_precheck: bool,
+) -> Option<(u32, [(u32, u8); MAXK])> {
+    let mut best_size = u32::MAX;
+    let mut best_order = [(0u32, 0u8); MAXK];
+    let k = sel.len();
+    for_each_let_order(cuts, sel, &mut |order| {
+        let res = if skip_precheck {
+            r.size_checked(sel, order)
+        } else {
+            r.size(sel, order)
+        };
+        if let Ok(n) = res {
+            if n < best_size {
+                best_size = n;
+                best_order[..k].copy_from_slice(order);
+            }
+        }
+    });
+    if best_size < u32::MAX {
+        Some((best_size, best_order))
+    } else {
+        None
     }
 }
 
 /// Best size of one configuration over its let orders.
+#[cfg(test)]
 pub fn best(r: &mut Renderer, cuts: &[Cut], sel: &[usize]) -> Option<(u32, Vec<(u32, u8)>)> {
-    let mut best: Option<(u32, Vec<(u32, u8)>)> = None;
-    for order in let_orders(cuts, sel) {
-        if let Ok(n) = r.size(sel, &order) {
-            if best.as_ref().is_none_or(|b| n < b.0) {
-                best = Some((n, order));
+    best_inline(r, cuts, sel, false).map(|(s, ord)| (s, ord[..sel.len()].to_vec()))
+}
+
+/// Precomputed pairwise compatibility of candidate cuts under `Renderer::precheck`.
+struct Compat {
+    words_per_row: usize,
+    bits: Vec<u64>,
+    self_ok: Vec<bool>,
+}
+
+impl Compat {
+    fn new(core: &Core, cuts: &[Cut]) -> Self {
+        let n = cuts.len();
+        let words_per_row = n.div_ceil(64).max(1);
+        let mut bits = vec![0u64; n * words_per_row];
+        let mut self_ok = vec![true; n];
+        for i in 0..n {
+            let c = &cuts[i];
+            let mut ok = true;
+            'self_chk: for (ui, &u) in c.uses.iter().enumerate() {
+                for (uj, &w) in c.uses.iter().enumerate() {
+                    if ui != uj && u == w {
+                        ok = false;
+                        break 'self_chk;
+                    }
+                }
+                if ui > 0 && core.within(c.at, u) {
+                    ok = false;
+                    break 'self_chk;
+                }
+            }
+            self_ok[i] = ok;
+        }
+        for i in 0..n {
+            let c = &cuts[i];
+            for j in i + 1..n {
+                let d = &cuts[j];
+                if pair_ok(core, c, d) {
+                    bits[i * words_per_row + (j >> 6)] |= 1u64 << (j & 63);
+                    bits[j * words_per_row + (i >> 6)] |= 1u64 << (i & 63);
+                }
+            }
+        }
+        Compat {
+            words_per_row,
+            bits,
+            self_ok,
+        }
+    }
+
+    #[inline]
+    fn ok(&self, i: usize, j: usize) -> bool {
+        (self.bits[i * self.words_per_row + (j >> 6)] >> (j & 63)) & 1 != 0
+    }
+}
+
+fn pair_ok(core: &Core, c: &Cut, d: &Cut) -> bool {
+    for (i, &u) in c.uses.iter().enumerate() {
+        for &w in &d.uses {
+            if u == w || (i > 0 && core.within(w, u)) {
+                return false;
+            }
+        }
+        if i > 0 && core.within(d.at, u) {
+            return false;
+        }
+    }
+    for (j, &w) in d.uses.iter().enumerate() {
+        if j > 0 {
+            for &u in &c.uses {
+                if core.within(u, w) {
+                    return false;
+                }
+            }
+            if core.within(c.at, w) {
+                return false;
             }
         }
     }
-    best
+    true
+}
+
+#[inline]
+fn binom(n: usize, r: usize) -> u64 {
+    if r > n {
+        return 0;
+    }
+    let r = r.min(n - r);
+    let mut acc = 1u128;
+    for i in 0..r {
+        acc = acc * (n - i) as u128 / (i + 1) as u128;
+    }
+    acc as u64
 }
 
 #[derive(Default)]
@@ -700,41 +1084,75 @@ struct Tally {
     hits: Vec<(u32, Vec<usize>, LetOrder)>,
 }
 
-fn sweep(core: &Core, cuts: &[Cut], k: usize, report_le: u32) -> Tally {
+#[derive(Default)]
+struct WorkerTally {
+    valid: u64,
+    invalid: u64,
+    hist: Vec<u64>,
+    hits: Vec<(u32, Vec<usize>, LetOrder)>,
+}
+
+impl WorkerTally {
+    #[inline]
+    fn record_size(&mut self, s: u32) {
+        let su = s as usize;
+        if su >= self.hist.len() {
+            self.hist.resize(su + 1, 0);
+        }
+        self.hist[su] += 1;
+    }
+
+    fn merge_into(self, g: &mut Tally) {
+        g.valid += self.valid;
+        g.invalid += self.invalid;
+        for (s, c) in self.hist.into_iter().enumerate() {
+            if c != 0 {
+                *g.hist.entry(s as u32).or_default() += c;
+            }
+        }
+        g.hits.extend(self.hits);
+    }
+}
+
+fn sweep(core: &Core, cuts: &[Cut], compat: &Compat, k: usize, report_le: u32) -> Tally {
     let n = cuts.len();
     let total = Mutex::new(Tally::default());
-    (0..n).into_par_iter().for_each(|i0| {
-        let mut r = Renderer::new(core, cuts);
-        let mut t = Tally::default();
-        let mut sel = vec![i0];
-        rec(&mut r, cuts, &mut sel, k, n, report_le, &mut t);
-        let mut g = total.lock().unwrap();
-        g.valid += t.valid;
-        g.invalid += t.invalid;
-        for (s, c) in t.hist {
-            *g.hist.entry(s).or_default() += c;
-        }
-        g.hits.extend(t.hits);
-    });
+    (0..n).into_par_iter().for_each_init(
+        || (Renderer::new(core, cuts), Vec::with_capacity(MAXK)),
+        |(r, sel), i0| {
+            let mut t = WorkerTally::default();
+            if !compat.self_ok[i0] {
+                t.invalid += binom(n - 1 - i0, k - 1);
+            } else {
+                sel.clear();
+                sel.push(i0);
+                rec(r, cuts, compat, sel, k, n, report_le, &mut t);
+            }
+            let mut g = total.lock().unwrap();
+            t.merge_into(&mut g);
+        },
+    );
     total.into_inner().unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rec(
     r: &mut Renderer,
     cuts: &[Cut],
+    compat: &Compat,
     sel: &mut Vec<usize>,
     k: usize,
     n: usize,
     report_le: u32,
-    t: &mut Tally,
+    t: &mut WorkerTally,
 ) {
     if sel.len() == k {
-        match best(r, cuts, sel) {
+        match best_inline(r, cuts, sel, true) {
             Some((s, order)) => {
                 t.valid += 1;
-                *t.hist.entry(s).or_default() += 1;
+                t.record_size(s);
                 if s <= report_le {
-                    t.hits.push((s, sel.clone(), order));
+                    t.hits.push((s, sel.clone(), order[..k].to_vec()));
                 }
             }
             None => t.invalid += 1,
@@ -742,9 +1160,14 @@ fn rec(
         return;
     }
     let last = *sel.last().unwrap();
+    let rem = k - 1 - sel.len();
     for i in last + 1..n {
+        if !compat.self_ok[i] || sel.iter().any(|&p| !compat.ok(p, i)) {
+            t.invalid += binom(n - 1 - i, rem);
+            continue;
+        }
         sel.push(i);
-        rec(r, cuts, sel, k, n, report_le, t);
+        rec(r, cuts, compat, sel, k, n, report_le, t);
         sel.pop();
     }
 }
@@ -795,6 +1218,7 @@ pub fn run(argv: &[String]) -> R<()> {
     };
     let core = Core::from_term(&core_t);
     let cuts = candidates(&core);
+    let compat = Compat::new(&core, &cuts);
     let report_le = report_le.unwrap_or(input.size());
     println!(
         "input {} bits; core {} bits ({} nodes); {} candidate cuts ({} shared)",
@@ -812,7 +1236,7 @@ pub fn run(argv: &[String]) -> R<()> {
     }
     for k in 1..=max_cuts {
         let t0 = Instant::now();
-        let t = sweep(&core, &cuts, k, report_le);
+        let t = sweep(&core, &cuts, &compat, k, report_le);
         let min = t.hist.keys().next().copied();
         if let Some(m) = min {
             overall = overall.min(m);
@@ -884,14 +1308,18 @@ fn decompose(core: &Core, cuts: &[Cut], input: &T) -> Option<(Vec<usize>, LetOrd
     let n = cuts.len();
     let mut found = None;
     let check = |sel: &[usize], r: &mut Renderer| {
-        for order in let_orders(cuts, sel) {
-            if let Ok(s) = r.size(sel, &order) {
-                if s == want && r.term(sel, &order).ok().as_ref() == Some(input) {
-                    return Some((sel.to_vec(), order));
+        let mut hit = None;
+        for_each_let_order(cuts, sel, &mut |order| {
+            if hit.is_some() {
+                return;
+            }
+            if let Ok(s) = r.size(sel, order) {
+                if s == want && r.term(sel, order).ok().as_ref() == Some(input) {
+                    hit = Some((sel.to_vec(), order.to_vec()));
                 }
             }
-        }
-        None
+        });
+        hit
     };
     'outer: for i in 0..n {
         if let Some(x) = check(&[i], &mut r) {
@@ -914,6 +1342,7 @@ fn run_around(bits: &str, m: usize, report_le: Option<u32>, threads: usize) -> R
     let input = T::parse(bits).ok_or("blam golf letopt: --bits is not a closed BLC term")?;
     let core = Core::from_term(&core_of(&input)?);
     let cuts = candidates(&core);
+    let compat = Compat::new(&core, &cuts);
     let report_le = report_le.unwrap_or(input.size());
     let Some((base, _)) = decompose(&core, &cuts, &input) else {
         return Err("blam golf letopt: the input is not one or two cuts of its core".into());
@@ -923,24 +1352,40 @@ fn run_around(bits: &str, m: usize, report_le: Option<u32>, threads: usize) -> R
         return Err(format!("blam golf letopt: at most {} cuts in total", MAXK));
     }
     let rest: Vec<usize> = (0..cuts.len()).filter(|c| !base.contains(c)).collect();
+    let rest_compat_base: Vec<bool> = rest
+        .iter()
+        .map(|&c| compat.self_ok[c] && base.iter().all(|&b| compat.ok(b, c)))
+        .collect();
     for extra in 1..=m {
         let t0 = Instant::now();
         let total = Mutex::new(Tally::default());
-        (0..rest.len()).into_par_iter().for_each(|i0| {
-            let mut r = Renderer::new(&core, &cuts);
-            let mut t = Tally::default();
-            let mut pick = vec![i0];
-            around_rec(
-                &mut r, &cuts, &base, &rest, &mut pick, extra, report_le, &mut t,
-            );
-            let mut g = total.lock().unwrap();
-            g.valid += t.valid;
-            g.invalid += t.invalid;
-            for (s, c) in t.hist {
-                *g.hist.entry(s).or_default() += c;
-            }
-            g.hits.extend(t.hits);
-        });
+        (0..rest.len()).into_par_iter().for_each_init(
+            || (Renderer::new(&core, &cuts), Vec::with_capacity(MAXK)),
+            |(r, sel), i0| {
+                let mut t = WorkerTally::default();
+                if !rest_compat_base[i0] {
+                    t.invalid += binom(rest.len() - 1 - i0, extra - 1);
+                } else {
+                    sel.clear();
+                    sel.extend_from_slice(&base);
+                    sel.push(rest[i0]);
+                    around_rec(
+                        r,
+                        &cuts,
+                        &compat,
+                        &rest,
+                        &rest_compat_base,
+                        sel,
+                        i0,
+                        base.len() + extra,
+                        report_le,
+                        &mut t,
+                    );
+                }
+                let mut g = total.lock().unwrap();
+                t.merge_into(&mut g);
+            },
+        );
         let t = total.into_inner().unwrap();
         let low: Vec<String> = t
             .hist
@@ -975,33 +1420,49 @@ fn run_around(bits: &str, m: usize, report_le: Option<u32>, threads: usize) -> R
 fn around_rec(
     r: &mut Renderer,
     cuts: &[Cut],
-    base: &[usize],
+    compat: &Compat,
     rest: &[usize],
-    pick: &mut Vec<usize>,
-    k: usize,
+    rest_compat_base: &[bool],
+    sel: &mut Vec<usize>,
+    last_idx: usize,
+    target_k: usize,
     report_le: u32,
-    t: &mut Tally,
+    t: &mut WorkerTally,
 ) {
-    if pick.len() == k {
-        let mut sel: Vec<usize> = base.to_vec();
-        sel.extend(pick.iter().map(|&i| rest[i]));
-        match best(r, cuts, &sel) {
+    if sel.len() == target_k {
+        match best_inline(r, cuts, sel, true) {
             Some((s, order)) => {
                 t.valid += 1;
-                *t.hist.entry(s).or_default() += 1;
+                t.record_size(s);
                 if s <= report_le {
-                    t.hits.push((s, sel, order));
+                    t.hits.push((s, sel.clone(), order[..target_k].to_vec()));
                 }
             }
             None => t.invalid += 1,
         }
         return;
     }
-    let last = *pick.last().unwrap();
-    for i in last + 1..rest.len() {
-        pick.push(i);
-        around_rec(r, cuts, base, rest, pick, k, report_le, t);
-        pick.pop();
+    let rem = target_k - 1 - sel.len();
+    for i in last_idx + 1..rest.len() {
+        let c = rest[i];
+        if !rest_compat_base[i] || sel.iter().any(|&p| !compat.ok(p, c)) {
+            t.invalid += binom(rest.len() - 1 - i, rem);
+            continue;
+        }
+        sel.push(c);
+        around_rec(
+            r,
+            cuts,
+            compat,
+            rest,
+            rest_compat_base,
+            sel,
+            i,
+            target_k,
+            report_le,
+            t,
+        );
+        sel.pop();
     }
 }
 

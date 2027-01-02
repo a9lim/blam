@@ -33,9 +33,49 @@
 
 use crate::args::{self, Args, R};
 use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 use std::time::Instant;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5).bitxor_mul(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.rotate_left(5).bitxor_mul(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.rotate_left(5).bitxor_mul(i);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+trait FxMul {
+    fn bitxor_mul(self, rhs: u64) -> u64;
+}
+
+impl FxMul for u64 {
+    #[inline]
+    fn bitxor_mul(self, rhs: u64) -> u64 {
+        (self ^ rhs).wrapping_mul(0x517cc1b727220a95)
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 const USAGE: &str = "\
 blam golf component — βη component search under a size ceiling
@@ -130,13 +170,11 @@ fn subst(o: u32, x: &P, t: &P) -> P {
     }
 }
 
-fn encode(t: &N, out: &mut Key, lams: &mut u32) {
+fn encode_shifted(t: &N, shift_down: u32, cutoff: u32, out: &mut Key, lams: &mut u32) {
     match t {
         N::V(i) => {
-            for _ in 0..=*i {
-                out.push(true);
-            }
-            out.push(false);
+            let j = if *i >= cutoff { *i - shift_down } else { *i };
+            out.push_ones_zero(j + 1);
         }
         N::L(g, b) => {
             if *g {
@@ -144,15 +182,13 @@ fn encode(t: &N, out: &mut Key, lams: &mut u32) {
                 out.tags |= 1 << *lams;
             }
             *lams += 1;
-            out.push(false);
-            out.push(false);
-            encode(b, out, lams);
+            out.push_bits(0, 2);
+            encode_shifted(b, shift_down, cutoff + 1, out, lams);
         }
         N::A(f, x) => {
-            out.push(false);
-            out.push(true);
-            encode(f, out, lams);
-            encode(x, out, lams);
+            out.push_bits(1, 2);
+            encode_shifted(f, shift_down, cutoff, out, lams);
+            encode_shifted(x, shift_down, cutoff, out, lams);
         }
     }
 }
@@ -187,38 +223,170 @@ fn decode(k: &Key) -> P {
 
 /// A term's wire bits, packed MSB-first, plus its boolean-binder flags (bit
 /// i = the i-th λ in preorder; only the first 64 λs can carry one): the
-/// visited-set key.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Debug)]
+/// visited-set key. Inline for terms up to 256 bits (zero heap allocation).
+#[derive(Clone, Default, Debug)]
 pub struct Key {
-    w: Vec<u64>,
+    w: [u64; 4],
+    /// Boxed to keep `Key` 56 bytes (8-byte niche) on the common `<= 256`-bit path.
+    #[allow(clippy::box_collection)]
+    extra: Option<Box<Vec<u64>>>,
     len: u32,
     tags: u64,
 }
 
+impl PartialEq for Key {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.tags == other.tags
+            && self.w == other.w
+            && self.extra == other.extra
+    }
+}
+
+impl Eq for Key {}
+
+impl Hash for Key {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.len);
+        state.write_u64(self.tags);
+        state.write_u64(self.w[0]);
+        state.write_u64(self.w[1]);
+        state.write_u64(self.w[2]);
+        state.write_u64(self.w[3]);
+        if let Some(ref e) = self.extra {
+            for &word in e.iter() {
+                state.write_u64(word);
+            }
+        }
+    }
+}
+
+impl Ord for Key {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        let na = (self.len as usize).div_ceil(64);
+        let nb = (other.len as usize).div_ceil(64);
+        let common = na.min(nb);
+        let inline_common = common.min(4);
+        for i in 0..inline_common {
+            match self.w[i].cmp(&other.w[i]) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        if common > 4 {
+            let ea = self.extra.as_ref().unwrap();
+            let eb = other.extra.as_ref().unwrap();
+            for i in 0..(common - 4) {
+                match ea[i].cmp(&eb[i]) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+        }
+        na.cmp(&nb)
+            .then_with(|| self.len.cmp(&other.len))
+            .then_with(|| self.tags.cmp(&other.tags))
+    }
+}
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Key {
+    #[inline]
+    fn word_mut(&mut self, wi: usize) -> &mut u64 {
+        if wi < 4 {
+            &mut self.w[wi]
+        } else {
+            let idx = wi - 4;
+            let extra = self.extra.get_or_insert_with(|| Box::new(Vec::new()));
+            if idx >= extra.len() {
+                extra.resize(idx + 1, 0);
+            }
+            &mut extra[idx]
+        }
+    }
+
+    #[inline]
     fn push(&mut self, b: bool) {
         let i = self.len as usize;
-        if i.is_multiple_of(64) {
-            self.w.push(0);
-        }
+        let wi = i >> 6;
+        let slot = self.word_mut(wi);
         if b {
-            self.w[i / 64] |= 1 << (63 - i % 64);
+            *slot |= 1u64 << (63 - (i & 63));
         }
         self.len += 1;
     }
-    fn get(&self, i: usize) -> bool {
-        self.w[i / 64] >> (63 - i % 64) & 1 == 1
+
+    #[inline]
+    fn push_bits(&mut self, bits: u64, count: u32) {
+        let pos = self.len as usize;
+        let wi = pos >> 6;
+        let off = (pos & 63) as u32;
+        let avail = 64 - off;
+        if count <= avail {
+            *self.word_mut(wi) |= bits << (avail - count);
+        } else {
+            let lo = count - avail;
+            *self.word_mut(wi) |= bits >> lo;
+            *self.word_mut(wi + 1) |= bits << (64 - lo);
+        }
+        self.len += count;
     }
+
+    #[inline]
+    fn push_ones_zero(&mut self, mut ones: u32) {
+        if ones < 63 {
+            let mask = ((1u64 << ones) - 1) << 1;
+            self.push_bits(mask, ones + 1);
+            return;
+        }
+        while ones >= 64 {
+            self.push_bits(u64::MAX, 64);
+            ones -= 64;
+        }
+        if ones > 0 {
+            self.push_bits((1u64 << ones) - 1, ones);
+        }
+        self.push_bits(0, 1);
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        let wi = i >> 6;
+        let word = if wi < 4 {
+            self.w[wi]
+        } else {
+            self.extra.as_ref().unwrap()[wi - 4]
+        };
+        (word >> (63 - (i & 63))) & 1 == 1
+    }
+
     fn bits(&self) -> String {
         (0..self.len as usize)
             .map(|i| if self.get(i) { '1' } else { '0' })
             .collect()
     }
+
     fn of(t: &N) -> Key {
         let mut k = Key::default();
-        encode(t, &mut k, &mut 0);
+        encode_shifted(t, 0, 0, &mut k, &mut 0);
         k
     }
+
+    fn of_shifted(t: &N, shift_down: u32) -> Key {
+        let mut k = Key::default();
+        encode_shifted(t, shift_down, 0, &mut k, &mut 0);
+        k
+    }
+
     fn parse(s: &str) -> Key {
         let mut k = Key::default();
         for c in s.bytes() {
@@ -230,22 +398,47 @@ impl Key {
 
 // ------------------------------------------------------------------ positions
 
-type Path = Vec<u8>;
+#[derive(Clone, Copy)]
+struct Span {
+    off: u32,
+    len: u16,
+}
 
-fn positions(t: &P, path: &mut Path, depth: u32, out: &mut Vec<(Path, P, u32)>) {
-    out.push((path.clone(), t.clone(), depth));
+impl Span {
+    #[inline]
+    fn slice(self, buf: &[u8]) -> &[u8] {
+        let s = self.off as usize;
+        &buf[s..s + self.len as usize]
+    }
+}
+
+struct Pos {
+    span: Span,
+    node: P,
+    depth: u32,
+}
+
+fn positions(t: &P, path: &mut Vec<u8>, path_buf: &mut Vec<u8>, depth: u32, out: &mut Vec<Pos>) {
+    let off = path_buf.len() as u32;
+    let len = path.len() as u16;
+    path_buf.extend_from_slice(path);
+    out.push(Pos {
+        span: Span { off, len },
+        node: t.clone(),
+        depth,
+    });
     match &**t {
         N::L(_, b) => {
             path.push(1);
-            positions(b, path, depth + 1, out);
+            positions(b, path, path_buf, depth + 1, out);
             path.pop();
         }
         N::A(f, x) => {
             path.push(1);
-            positions(f, path, depth, out);
+            positions(f, path, path_buf, depth, out);
             path.pop();
             path.push(2);
-            positions(x, path, depth, out);
+            positions(x, path, path_buf, depth, out);
             path.pop();
         }
         N::V(_) => {}
@@ -292,17 +485,41 @@ struct Mover {
     contextual: bool,
 }
 
+#[derive(Default)]
+struct MoveScratch {
+    pos: Vec<Pos>,
+    path_cur: Vec<u8>,
+    path_buf: Vec<u8>,
+    info: Info,
+    liftable: FxMap<Key, usize>,
+    order: Vec<Key>,
+    occs: Vec<Vec<(Span, u32, usize)>>,
+    holes: Vec<(usize, usize, u32)>,
+}
+
 impl Mover {
-    fn neighbors(&self, t: &P, out: &mut Vec<Key>) {
-        let mut pos = Vec::new();
-        positions(t, &mut Vec::new(), 0, &mut pos);
+    fn neighbors(&self, t: &P, scratch: &mut MoveScratch, out: &mut Vec<Key>) {
+        scratch.pos.clear();
+        scratch.path_cur.clear();
+        scratch.path_buf.clear();
+        positions(
+            t,
+            &mut scratch.path_cur,
+            &mut scratch.path_buf,
+            0,
+            &mut scratch.pos,
+        );
+        let pos = &scratch.pos;
+        let path_buf = &scratch.path_buf;
         let mut emit = |n: P| {
             if size(&n) <= self.limit {
                 out.push(Key::of(&n));
             }
         };
         // reductions and η−
-        for (p, s, _) in &pos {
+        for entry in pos {
+            let p = entry.span.slice(path_buf);
+            let s = &entry.node;
             if let N::A(f, x) = &**s {
                 if let N::L(_, b) = &**f {
                     emit(put(t, p, subst(0, x, b)));
@@ -319,94 +536,121 @@ impl Mover {
                 }
             }
         }
-        // η+
-        if self.eta {
-            let base = size(t);
-            for (p, s, _) in &pos {
-                // \x. s' x costs 6 bits plus one per free occurrence of s
-                if base + 6 > self.limit {
-                    break;
-                }
-                emit(put(t, p, l(a(shift(s, 1, 0), v(0)))));
-            }
-        }
         // Per-position facts for the arithmetic size pre-checks. `pos` is in
         // preorder, so a node's subtree is the contiguous run that follows it.
-        let info = Info::of(&pos);
-        let tsize = size(t);
+        scratch.info.fill(pos);
+        let info = &scratch.info;
+        let tsize = info.size[0];
+        // η+
+        if self.eta && tsize + 6 <= self.limit {
+            for entry in pos {
+                let p = entry.span.slice(path_buf);
+                emit(put(t, p, l(a(shift(&entry.node, 1, 0), v(0)))));
+            }
+        }
         // abstractions
-        for (qi, (q, nn, dq)) in pos.iter().enumerate() {
+        for qi in 0..pos.len() {
+            let q = pos[qi].span.slice(path_buf);
+            let nn = &pos[qi].node;
+            let dq = pos[qi].depth;
             let end = qi + info.nodes[qi] as usize;
             let cross_n = info.above(qi, 0);
-            let mut liftable: HashMap<Key, Vec<(Path, u32, usize)>> = HashMap::new();
-            let mut order: Vec<Key> = Vec::new();
-            for (si, (p, s, ds)) in pos.iter().enumerate().take(end).skip(qi + 1) {
-                let k = ds - dq;
+            scratch.liftable.clear();
+            scratch.order.clear();
+            for si in qi + 1..end {
+                let k = pos[si].depth - dq;
                 if info.minfree[si] < k {
                     continue;
                 }
-                let key = Key::of(&shift(s, -(k as i64), 0));
-                liftable
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        order.push(key);
-                        Vec::new()
-                    })
-                    .push((p[q.len()..].to_vec(), k, si));
-            }
-            for key in &order {
-                let occ = &liftable[key];
-                let mut sets: Vec<Vec<(Path, u32, usize)>> =
-                    occ.iter().map(|o| vec![o.clone()]).collect();
-                if occ.len() > 1
-                    && !occ
-                        .iter()
-                        .any(|(x, _, _)| occ.iter().any(|(y, _, _)| x != y && nested(x, y)))
-                {
-                    sets.push(occ.clone());
+                let key = Key::of_shifted(&pos[si].node, k);
+                let rel = Span {
+                    off: pos[si].span.off + q.len() as u32,
+                    len: pos[si].span.len - q.len() as u16,
+                };
+                match scratch.liftable.entry(key) {
+                    Entry::Occupied(e) => {
+                        scratch.occs[*e.get()].push((rel, k, si));
+                    }
+                    Entry::Vacant(e) => {
+                        let idx = scratch.order.len();
+                        scratch.order.push(e.key().clone());
+                        e.insert(idx);
+                        if idx == scratch.occs.len() {
+                            scratch.occs.push(Vec::new());
+                        } else {
+                            scratch.occs[idx].clear();
+                        }
+                        scratch.occs[idx].push((rel, k, si));
+                    }
                 }
+            }
+            for idx in 0..scratch.order.len() {
+                let key = &scratch.order[idx];
+                let occ = &scratch.occs[idx];
                 let fvo = info.above(occ[0].2, 0);
                 let lifted_size = key.len;
-                for chosen in sets {
-                    // new = T - N + (app + λ) + N' + lifted, where N' is N
-                    // shifted (+1 per crossing reference) with each S replaced
-                    // by the let variable.
-                    let mut n_new = info.size[qi] + cross_n;
-                    for (_, k, si) in &chosen {
-                        n_new = n_new - info.size[*si] - fvo + k + 2;
-                    }
-                    if tsize - info.size[qi] + 4 + n_new + lifted_size > self.limit {
+                let base_overhead = tsize - info.size[qi] + 4 + lifted_size;
+                // Single-occurrence abstractions
+                for &(rel, k, si) in occ {
+                    let n_new = info.size[qi] + cross_n - info.size[si] - fvo + k + 2;
+                    if base_overhead + n_new > self.limit {
                         continue;
                     }
                     let mut body = shift(nn, 1, 0);
-                    for (p, k, _) in &chosen {
-                        body = put(&body, p, v(*k));
-                    }
+                    body = put(&body, rel.slice(path_buf), v(k));
                     let n = put(t, q, a(l(body), decode(key)));
-                    debug_assert_eq!(size(&n), tsize - info.size[qi] + 4 + n_new + lifted_size);
+                    debug_assert_eq!(size(&n), base_overhead + n_new);
                     emit(n);
+                }
+                // All-occurrences abstraction (when >1 and pairwise non-nested)
+                if occ.len() > 1
+                    && !occ.iter().enumerate().any(|(ai, &(ax, _, _))| {
+                        let ax_s = ax.slice(path_buf);
+                        occ.iter()
+                            .enumerate()
+                            .any(|(bi, &(by, _, _))| ai != bi && nested(ax_s, by.slice(path_buf)))
+                    })
+                {
+                    let mut n_new = info.size[qi] + cross_n;
+                    for &(_, k, si) in occ {
+                        n_new = n_new - info.size[si] - fvo + k + 2;
+                    }
+                    if base_overhead + n_new <= self.limit {
+                        let mut body = shift(nn, 1, 0);
+                        for &(rel, k, _) in occ {
+                            body = put(&body, rel.slice(path_buf), v(k));
+                        }
+                        let n = put(t, q, a(l(body), decode(key)));
+                        debug_assert_eq!(size(&n), base_overhead + n_new);
+                        emit(n);
+                    }
                 }
             }
         }
         // anti-unifications
         if self.au {
-            let mut holes: Vec<(usize, usize, u32)> = Vec::new();
-            for (qi, (q, nn, dq)) in pos.iter().enumerate() {
+            let holes = &mut scratch.holes;
+            for qi in 0..pos.len() {
+                let q = pos[qi].span.slice(path_buf);
+                let nn = &pos[qi].node;
+                let dq = pos[qi].depth;
                 let end = qi + info.nodes[qi] as usize;
                 let cross_n = info.above(qi, 0);
                 for i in qi + 1..end {
                     if info.kind[i] == 0 {
                         continue;
                     }
+                    let ki = info.kind[i];
+                    let k1 = pos[i].depth - dq;
                     for j in i + info.nodes[i] as usize..end {
                         // j is not inside i (preorder: i's subtree is i..i+nodes)
-                        if info.kind[j] != info.kind[i] {
+                        if info.kind[j] != ki {
                             continue;
                         }
-                        let (k1, k2) = (pos[i].2 - dq, pos[j].2 - dq);
+                        let k2 = pos[j].depth - dq;
                         holes.clear();
                         let mut sk = SkSize::default();
-                        if !au_walk(&info, i, j, 0, k1, k2, &mut holes, &mut sk, true) {
+                        if !au_walk(info, i, j, 0, k1, k2, holes, &mut sk, true) {
                             continue;
                         }
                         let h = holes.len() as u32;
@@ -414,14 +658,12 @@ impl Mover {
                             continue;
                         }
                         let g = sk.fixed + h * sk.leaves_h - sk.sum_j + 2 * h;
-                        let mut sites = 0;
-                        for (k, which) in [(k1, 0usize), (k2, 1)] {
-                            sites += k + 2;
-                            for &(u1, u2, d) in &holes {
-                                let u = if which == 0 { u1 } else { u2 };
-                                let hole = info.size[u] - d * info.above(u, 0);
-                                sites += 2 + hole + info.above(u, k + d);
-                            }
+                        let mut sites = k1 + 2 + k2 + 2;
+                        for &(u1, u2, d) in holes.iter() {
+                            let h1 = info.size[u1] - d * info.above(u1, 0);
+                            sites += 2 + h1 + info.above(u1, k1 + d);
+                            let h2 = info.size[u2] - d * info.above(u2, 0);
+                            sites += 2 + h2 + info.above(u2, k2 + d);
                         }
                         let n_new = info.size[qi] + cross_n
                             - info.size[i]
@@ -432,8 +674,10 @@ impl Mover {
                         if tsize - info.size[qi] + 4 + n_new + g > self.limit {
                             continue;
                         }
-                        let (p1, s1, _) = &pos[i];
-                        let (p2, s2, _) = &pos[j];
+                        let p1 = pos[i].span.slice(path_buf);
+                        let s1 = &pos[i].node;
+                        let p2 = pos[j].span.slice(path_buf);
+                        let s2 = &pos[j].node;
                         let Some((skel, hs)) = antiunify(s1, k1, s2, k2) else {
                             continue;
                         };
@@ -461,12 +705,13 @@ impl Mover {
             }
         }
         if self.contextual {
-            contextual_moves(t, &pos, &mut emit);
+            contextual_moves(t, pos, path_buf, &mut emit);
         }
     }
 }
 
 /// Per-position facts for a term's preorder positions.
+#[derive(Default)]
 struct Info {
     /// 0 = variable, 1 = λ, 2 = application
     kind: Vec<u8>,
@@ -474,9 +719,11 @@ struct Info {
     size: Vec<u32>,
     nodes: Vec<u32>,
     minfree: Vec<u32>,
-    /// hist[i][m]: variable occurrences in position i's subtree whose index,
-    /// relative to position i, is m (m < HIST; deeper counts saturate there).
-    hist: Vec<[u16; HIST]>,
+    free_mask: Vec<u128>,
+    /// Compact suffix-sum table: `suf[i * stride + m]` is the count of variable
+    /// occurrences in position `i`'s subtree whose relative index is >= `m`.
+    stride: usize,
+    suf: Vec<u16>,
 }
 
 /// Histogram width: relative indices are below the term's binder depth, so
@@ -485,56 +732,104 @@ struct Info {
 const HIST: usize = 128;
 
 impl Info {
-    fn of(pos: &[(Path, P, u32)]) -> Info {
+    fn fill(&mut self, pos: &[Pos]) {
         let n = pos.len();
-        let mut info = Info {
-            kind: vec![0; n],
-            var: vec![0; n],
-            size: vec![0; n],
-            nodes: vec![1; n],
-            minfree: vec![u32::MAX; n],
-            hist: vec![[0; HIST]; n],
-        };
-        for i in (0..n).rev() {
-            let t = &pos[i].1;
-            info.size[i] = size(t);
-            match &**t {
+        self.kind.resize(n, 0);
+        self.var.resize(n, 0);
+        self.size.resize(n, 0);
+        self.nodes.resize(n, 1);
+        self.minfree.resize(n, u32::MAX);
+        self.free_mask.resize(n, 0);
+
+        let mut max_var = 0u32;
+        for (i, entry) in pos.iter().enumerate() {
+            match &*entry.node {
                 N::V(x) => {
-                    info.var[i] = *x;
-                    info.hist[i][(*x as usize).min(HIST - 1)] += 1;
+                    self.kind[i] = 0;
+                    self.var[i] = *x;
+                    if *x > max_var {
+                        max_var = *x;
+                    }
                 }
                 N::L(..) => {
-                    info.kind[i] = 1;
-                    info.nodes[i] = 1 + info.nodes[i + 1];
-                    let b = info.hist[i + 1];
-                    info.hist[i][..HIST - 1].copy_from_slice(&b[1..]);
+                    self.kind[i] = 1;
                 }
                 N::A(..) => {
-                    info.kind[i] = 2;
+                    self.kind[i] = 2;
+                }
+            }
+        }
+        let stride = (max_var as usize + 1).clamp(1, HIST);
+        self.stride = stride;
+        let needed = n * stride;
+        if self.suf.len() < needed {
+            self.suf.resize(needed, 0);
+        }
+
+        for i in (0..n).rev() {
+            let row = i * stride;
+            match self.kind[i] {
+                0 => {
+                    let x = self.var[i];
+                    self.nodes[i] = 1;
+                    self.size[i] = x + 2;
+                    let clamped = (x as usize).min(HIST - 1);
+                    self.free_mask[i] = 1u128 << clamped;
+                    self.minfree[i] = clamped as u32;
+                    let k = clamped.min(stride - 1);
+                    self.suf[row..row + k + 1].fill(1);
+                    self.suf[row + k + 1..row + stride].fill(0);
+                }
+                1 => {
+                    let c = i + 1;
+                    self.nodes[i] = 1 + self.nodes[c];
+                    self.size[i] = 2 + self.size[c];
+                    let mask = self.free_mask[c] >> 1;
+                    self.free_mask[i] = mask;
+                    self.minfree[i] = if mask == 0 {
+                        u32::MAX
+                    } else {
+                        mask.trailing_zeros()
+                    };
+                    let crow = c * stride;
+                    // Shift relative indices down by 1 (index 0 becomes bound).
+                    self.suf.copy_within(crow + 1..crow + stride, row);
+                    self.suf[row + stride - 1] = 0;
+                }
+                _ => {
                     let f = i + 1;
-                    let x = f + info.nodes[f] as usize;
-                    info.nodes[i] = 1 + info.nodes[f] + info.nodes[x];
-                    for m in 0..HIST {
-                        info.hist[i][m] = info.hist[f][m] + info.hist[x][m];
+                    let x = f + self.nodes[f] as usize;
+                    self.nodes[i] = 1 + self.nodes[f] + self.nodes[x];
+                    self.size[i] = 2 + self.size[f] + self.size[x];
+                    let mask = self.free_mask[f] | self.free_mask[x];
+                    self.free_mask[i] = mask;
+                    self.minfree[i] = if mask == 0 {
+                        u32::MAX
+                    } else {
+                        mask.trailing_zeros()
+                    };
+                    let frow = f * stride;
+                    let xrow = x * stride;
+                    for m in 0..stride {
+                        self.suf[row + m] = self.suf[frow + m] + self.suf[xrow + m];
                     }
                 }
             }
-            info.minfree[i] = info.hist[i]
-                .iter()
-                .position(|&c| c > 0)
-                .map_or(u32::MAX, |m| m as u32);
         }
-        info
     }
 
     /// Occurrences in position i's subtree with relative index >= m.
+    #[inline]
     fn above(&self, i: usize, m: u32) -> u32 {
-        self.hist[i][(m as usize).min(HIST)..]
-            .iter()
-            .map(|&c| c as u32)
-            .sum()
+        let mu = m as usize;
+        if mu < self.stride {
+            self.suf[i * self.stride + mu] as u32
+        } else {
+            0
+        }
     }
 
+    #[inline]
     fn children(&self, i: usize) -> (usize, usize) {
         (i + 1, i + 1 + self.nodes[i + 1] as usize)
     }
@@ -744,8 +1039,10 @@ fn build_skeleton(s: &Sk, h: u32, d: u32) -> P {
 /// (b X Y) Z  <~>  b (X Z) (Y Z)        F (b X Y)  <~>  b (F X) (F Y)
 /// \v. b X Y  <~>  b (\v. X) (\v. Y)    b X Y  ~>  b X[b:=true] Y[b:=false]
 /// ```
-fn contextual_moves(t: &P, pos: &[(Path, P, u32)], emit: &mut impl FnMut(P)) {
-    for (p, s, _) in pos {
+fn contextual_moves(t: &P, pos: &[Pos], path_buf: &[u8], emit: &mut impl FnMut(P)) {
+    for entry in pos {
+        let p = entry.span.slice(path_buf);
+        let s = &entry.node;
         // (b X Y) Z  ->  b (X Z) (Y Z)
         if let N::A(f, z) = &**s {
             if let Some((b, x, y)) = selector(f) {
@@ -773,7 +1070,7 @@ fn contextual_moves(t: &P, pos: &[(Path, P, u32)], emit: &mut impl FnMut(P)) {
         // \v. b X Y  ->  b (\v. X) (\v. Y)   (b bound outside the λ)
         if let N::L(g, body) = &**s {
             if let Some((b, x, y)) = selector(body) {
-                if b >= 1 && is_boolean_var(t, &[p.as_slice(), &[1]].concat(), b) {
+                if b >= 1 && is_boolean_var(t, &[p, &[1]].concat(), b) {
                     emit(put(t, p, a(a(v(b - 1), lt(*g, x)), lt(*g, y))));
                 }
             }
@@ -896,7 +1193,7 @@ fn explore(
     max_states: usize,
     stop_below: u32,
 ) -> (Vec<Key>, Vec<u32>) {
-    let mut id: HashMap<Key, u32> = HashMap::new();
+    let mut id: FxMap<Key, u32> = FxMap::default();
     let mut all: Vec<Key> = vec![k0.clone()];
     let mut parent: Vec<u32> = vec![u32::MAX];
     id.insert(k0, 0);
@@ -907,10 +1204,10 @@ fn explore(
         layer += 1;
         let found: Vec<(u32, Vec<Key>)> = frontier
             .par_iter()
-            .map(|&i| {
+            .map_init(MoveScratch::default, |scratch, &i| {
                 let t = decode(&all[i as usize]);
                 let mut out = Vec::new();
-                mover.neighbors(&t, &mut out);
+                mover.neighbors(&t, scratch, &mut out);
                 out.sort_unstable();
                 out.dedup();
                 (i, out)
@@ -920,11 +1217,12 @@ fn explore(
         let mut shortest = u32::MAX;
         for (from, keys) in found {
             for k in keys {
-                if !id.contains_key(&k) {
+                if let Entry::Vacant(e) = id.entry(k) {
                     let n = all.len() as u32;
-                    shortest = shortest.min(k.len);
-                    id.insert(k.clone(), n);
-                    all.push(k);
+                    let k_ref = e.key();
+                    shortest = shortest.min(k_ref.len);
+                    all.push(k_ref.clone());
+                    e.insert(n);
                     parent.push(from);
                     next.push(n);
                 }

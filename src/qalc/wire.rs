@@ -934,7 +934,7 @@ fn p_nf_terminal(t: &mut Toks) -> R<NfTerminal> {
         }
         "te" => {
             let kind = p_error_kind(t)?;
-            let garbage = p_error_garbage(t)?;
+            let garbage = Box::new(p_error_garbage(t)?);
             NfTerminal::Error { kind, garbage }
         }
         x => return Err(format!("bad nf terminal tag '{x}'")),

@@ -35,7 +35,7 @@ use super::mark::{
 };
 use super::shared::Shared;
 use super::state::{KState, Kind, Residue, RunCore, Vb, Vert};
-use super::term::{binder_path, level, subterm, Dir, GateName, Term};
+use super::term::{level, subterm, Dir, GateName, Path, Term};
 use super::wire::{CertEntries, ColRow, Column};
 
 /// A `(gate, instance)` key — the identity every storage guard, replay
@@ -110,23 +110,131 @@ pub fn init_state() -> KState {
 // ---------------------------------------------------------------------------
 // Small constructors.
 
-fn det(rule: &'static str, state: KState) -> Vec<Row> {
-    vec![Row {
+/// Zero-allocation inline row container: every Gate-1 and Gate-2 step rule
+/// emits 0, 1, or 2 successor rows (`fire-h` = 2; all others = 0 or 1).
+#[derive(Debug)]
+pub(super) enum StepRows<T> {
+    Empty,
+    One(T),
+    Two(T, T),
+}
+
+impl<T> StepRows<T> {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_, _) => 2,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(a) => vec![a],
+            Self::Two(a, b) => vec![a, b],
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_vec(v: Vec<T>) -> StepRowsOrVec<T> {
+        let mut it = v.into_iter();
+        match (it.next(), it.next()) {
+            (None, _) => StepRowsOrVec::Inline(StepRows::Empty),
+            (Some(a), None) => StepRowsOrVec::Inline(StepRows::One(a)),
+            (Some(a), Some(b)) => {
+                if it.next().is_some() {
+                    StepRowsOrVec::Many
+                } else {
+                    StepRowsOrVec::Inline(StepRows::Two(a, b))
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum StepRowsOrVec<T> {
+    Inline(StepRows<T>),
+    Many,
+}
+
+impl<T> IntoIterator for StepRows<T> {
+    type Item = T;
+    type IntoIter = StepRowsIter<T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => StepRowsIter([None, None], 0),
+            Self::One(a) => StepRowsIter([Some(a), None], 0),
+            Self::Two(a, b) => StepRowsIter([Some(a), Some(b)], 0),
+        }
+    }
+}
+
+pub(super) struct StepRowsIter<T>([Option<T>; 2], usize);
+
+impl<T> Iterator for StepRowsIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        while self.1 < 2 {
+            let i = self.1;
+            self.1 += 1;
+            if let Some(v) = self.0[i].take() {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn det(rule: &'static str, state: KState) -> StepRows<Row> {
+    StepRows::One(Row {
         sign: 1,
         dk: 0,
         rule,
         state,
-    }]
+    })
+}
+
+#[inline]
+fn is_bullet<const COMPOSED: bool>(e: &TapeEntry) -> bool {
+    if COMPOSED {
+        matches!(e, TapeEntry::BulletBa)
+    } else {
+        matches!(e, TapeEntry::Bullet)
+    }
+}
+
+#[inline]
+fn bullet<const COMPOSED: bool>() -> TapeEntry {
+    if COMPOSED {
+        TapeEntry::BulletBa
+    } else {
+        TapeEntry::Bullet
+    }
 }
 
 /// The reference's error shape at gate/leaf/boundary rules: freeze the
-/// complete seven-register pre-entry state.
-fn err_full(rule: &'static str, c: &RunCore) -> Vec<Row> {
+/// complete seven-register pre-entry state. When called from the composed
+/// adapter (`COMPOSED = true`), converts `BulletBa` to plain `Bullet` in
+/// the frozen residue so terminal identity matches `kernel_token`.
+fn err_full<const COMPOSED: bool>(rule: &'static str, c: &RunCore) -> StepRows<Row> {
+    let frozen = if COMPOSED {
+        super::readback::kernel_token(c)
+    } else {
+        c.clone()
+    };
     det(
         rule,
         KState::RunDone {
             kind: Kind::Err,
-            residue: Residue::Full(Box::new(c.clone())),
+            residue: Residue::Full(Box::new(frozen)),
         },
     )
 }
@@ -308,7 +416,7 @@ struct Arrival<'a> {
 }
 
 /// At a gam-headed boundary: slot from tape shape, or `None`.
-fn classify_arrival(tape: &[TapeEntry]) -> Option<Arrival<'_>> {
+fn classify_arrival<const COMPOSED: bool>(tape: &[TapeEntry]) -> Option<Arrival<'_>> {
     if let [l, TapeEntry::Mu(g), tail @ ..] = tape {
         if let Some(head) = arr_head(l) {
             return Some(Arrival {
@@ -319,27 +427,29 @@ fn classify_arrival(tape: &[TapeEntry]) -> Option<Arrival<'_>> {
             });
         }
     }
-    if let [TapeEntry::Bullet, l, TapeEntry::Mu(g), tail @ ..] = tape {
-        if let Some(head) = arr_head(l) {
-            return Some(Arrival {
-                slot: 1,
-                head,
-                tail,
-                mu: *g,
-            });
+    if let [b0, l, TapeEntry::Mu(g), tail @ ..] = tape {
+        if is_bullet::<COMPOSED>(b0) {
+            if let Some(head) = arr_head(l) {
+                return Some(Arrival {
+                    slot: 1,
+                    head,
+                    tail,
+                    mu: *g,
+                });
+            }
         }
     }
     None
 }
 
-fn classify_root(tape: &[TapeEntry]) -> Option<u8> {
+fn classify_root<const COMPOSED: bool>(tape: &[TapeEntry]) -> Option<u8> {
     if let [l, TapeEntry::Rho, ..] = tape {
         if arr_head(l).is_some() {
             return Some(0);
         }
     }
-    if let [TapeEntry::Bullet, l, TapeEntry::Rho, ..] = tape {
-        if arr_head(l).is_some() {
+    if let [b0, l, TapeEntry::Rho, ..] = tape {
+        if is_bullet::<COMPOSED>(b0) && arr_head(l).is_some() {
             return Some(1);
         }
     }
@@ -401,7 +511,8 @@ pub fn step(term: &Term, s: &KState, cert: Option<&CertEntries>) -> Result<Vec<R
                     residue: residue.clone(),
                     tick: tick + 1,
                 },
-            ));
+            )
+            .into_vec());
         }
         KState::RunDone { kind, residue } => {
             return Ok(det(
@@ -411,19 +522,55 @@ pub fn step(term: &Term, s: &KState, cert: Option<&CertEntries>) -> Result<Vec<R
                     residue: residue.clone(),
                     tick: 0,
                 },
-            ));
+            )
+            .into_vec());
         }
         KState::Run(c) => c,
     };
+    step_run::<false>(term, c, cert).map(StepRows::into_vec)
+}
+
+/// Single-allocation `path.clone(); path.push(d)`.
+#[inline]
+fn push_path(path: &[Dir], d: Dir) -> Path {
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.extend_from_slice(path);
+    out.push(d);
+    out
+}
+
+/// Composed-alphabet entry point when the caller already resolved `code = subterm(term, &c.path)`.
+pub(super) fn step_composed_at(
+    term: &Term,
+    code: &Term,
+    c: &RunCore,
+    cert: Option<&CertEntries>,
+) -> Result<StepRows<Row>, Defect> {
+    step_run_at::<true>(term, code, c, cert)
+}
+
+fn step_run<const COMPOSED: bool>(
+    term: &Term,
+    c: &RunCore,
+    cert: Option<&CertEntries>,
+) -> Result<StepRows<Row>, Defect> {
     let Some(t) = subterm(term, &c.path) else {
         return Err(Defect::PathOffTerm);
     };
+    step_run_at::<COMPOSED>(term, t, c, cert)
+}
 
+fn step_run_at<const COMPOSED: bool>(
+    term: &Term,
+    t: &Term,
+    c: &RunCore,
+    cert: Option<&CertEntries>,
+) -> Result<StepRows<Row>, Defect> {
     // --- virtual boolean automaton at a gate leaf ---
     if let Some(vb) = c.vb {
         if vb.k < 2 {
             return Ok(match c.tape.first() {
-                Some(TapeEntry::Bullet) => det(
+                Some(b0) if is_bullet::<COMPOSED>(b0) => det(
                     "vb2",
                     run_t(
                         c,
@@ -436,29 +583,36 @@ pub fn step(term: &Term, s: &KState, cert: Option<&CertEntries>) -> Result<Vec<R
                 ),
                 // fewer outer bullets than 2: the answer boolean is
                 // itself the output (partially applied)
-                Some(TapeEntry::Rho) => det(
-                    "rootval",
-                    KState::RunDone {
-                        kind: if vb.bit == 0 {
-                            Kind::Halt0
-                        } else {
-                            Kind::Halt1
+                Some(TapeEntry::Rho) => {
+                    let frozen = if COMPOSED {
+                        super::readback::kernel_token(c)
+                    } else {
+                        c.clone()
+                    };
+                    det(
+                        "rootval",
+                        KState::RunDone {
+                            kind: if vb.bit == 0 {
+                                Kind::Halt0
+                            } else {
+                                Kind::Halt1
+                            },
+                            residue: Residue::Full(Box::new(frozen)),
                         },
-                        residue: Residue::Full(Box::new(c.clone())),
-                    },
-                ),
+                    )
+                }
                 // an inner probe sees a bare boolean VALUE answer
-                Some(TapeEntry::Mu(_)) => err_full("verr", c),
-                _ => err_full("stuck-vb", c),
+                Some(TapeEntry::Mu(_)) => err_full::<COMPOSED>("verr", c),
+                _ => err_full::<COMPOSED>("stuck-vb", c),
             });
         }
         // k == 2: emit the balanced seek bullets^(b'+1) . alpha_g(i, b')
         let Some(i) = instance(c) else {
-            return Ok(err_full("no-instance", c));
+            return Ok(err_full::<COMPOSED>("no-instance", c));
         };
         let mut tape = Vec::with_capacity(vb.bit as usize + 2 + c.tape.len());
         for _ in 0..=vb.bit {
-            tape.push(TapeEntry::Bullet);
+            tape.push(bullet::<COMPOSED>());
         }
         tape.push(TapeEntry::Alpha(
             Alpha {
@@ -478,72 +632,82 @@ pub fn step(term: &Term, s: &KState, cert: Option<&CertEntries>) -> Result<Vec<R
 
     // --- gate leaf rules ---
     if let (Term::Gate(g), Vert::D) = (t, c.d) {
-        return Ok(gate_leaf(c, *g));
+        return Ok(gate_leaf::<COMPOSED>(c, *g));
     }
 
     // --- boundary: U at 'a'-position with gam log head ---
     if c.d == Vert::U && c.path.last() == Some(&Dir::A) {
         if let Some(LogEntry::Gam(g)) = c.log.first() {
-            return Ok(boundary(c, *g, cert));
+            return Ok(boundary::<COMPOSED>(c, *g, cert));
         }
     }
 
     // --- root arrivals ---
     if c.d == Vert::U && c.path.is_empty() {
-        return Ok(root_arrival(c));
+        return Ok(root_arrival::<COMPOSED>(c));
     }
 
     // --- classical rules (lam_iam's eight, with lp_like transport and
     //     the typed rho/mu-stuck error entries) ---
     if c.d == Vert::D {
-        return classical_down(term, c, t);
+        return classical_down::<COMPOSED>(term, c, t);
     }
-    Ok(classical_up(c))
+    Ok(classical_up::<COMPOSED>(c))
 }
 
-fn gate_leaf(c: &RunCore, g: GateName) -> Vec<Row> {
+fn gate_leaf<const COMPOSED: bool>(c: &RunCore, g: GateName) -> StepRows<Row> {
     let Some(tag) = g.tag() else {
-        return err_full("species-leaf", c);
+        return err_full::<COMPOSED>("species-leaf", c);
     };
     match c.tape.first() {
-        Some(TapeEntry::Bullet) => {
+        Some(b0) if is_bullet::<COMPOSED>(b0) => {
             let Some(i) = instance(c) else {
-                return err_full("no-instance", c);
+                return err_full::<COMPOSED>("no-instance", c);
             };
             let mut j = 0;
-            while j < c.tape.len() && matches!(c.tape[j], TapeEntry::Bullet) {
+            while j < c.tape.len() && is_bullet::<COMPOSED>(&c.tape[j]) {
                 j += 1;
             }
-            let dead = ks_dead_keys(&c.ks);
-            let bitfree = ks_bitfree_keys(&c.ks);
+            let key_in_bitfree = || {
+                !c.ks.is_empty()
+                    && c.ks.iter().any(|e| match e {
+                        KsHead::Decode { gate, instance } => *gate == tag && instance == i,
+                        KsHead::DeadBundle(keys) => {
+                            keys.iter().any(|k| k.gate == tag && k.instance == *i)
+                        }
+                        _ => false,
+                    })
+            };
             if let Some(TapeEntry::Alpha(a)) = c.tape.get(j) {
                 if a.gate == tag {
                     // a ticket of this gate probed at this leaf
                     if a.instance != *i {
                         // a foreign instance's ticket probed here
-                        return err_full("alien-ticket", c);
+                        return err_full::<COMPOSED>("alien-ticket", c);
                     }
-                    if bitfree.contains(&(tag, i)) {
+                    if key_in_bitfree() {
                         // A live ticket must never shadow a
                         // bit-free dead-storage record
-                        return err_full("key-alias", c);
+                        return err_full::<COMPOSED>("key-alias", c);
                     }
                     if j == a.bit as usize + 1 {
                         // recall: consistent transit replay off the
                         // ticket, no fire; the discriminator moves to
                         // the instance-keyed replay record
-                        let have: Vec<&Frame> =
-                            c.rs.iter()
-                                .filter(|f| f.gate == tag && f.instance == *i)
-                                .collect();
-                        if have.iter().any(|f| f.bit != a.bit) || have.len() > 1 {
-                            return err_full("frame-conflict", c);
+                        let mut first_match: Option<&Frame> = None;
+                        for f in c.rs.iter() {
+                            if f.gate == tag && f.instance == *i {
+                                if f.bit != a.bit || first_match.is_some() {
+                                    return err_full::<COMPOSED>("frame-conflict", c);
+                                }
+                                first_match = Some(f);
+                            }
                         }
                         let fr2 = Frame {
                             gate: tag,
                             instance: i.clone(),
                             bit: a.bit,
-                            epoch: recall_epoch(&a.epoch, have.first().map(|f| &f.epoch)),
+                            epoch: recall_epoch(&a.epoch, first_match.map(|f| &f.epoch)),
                         };
                         let rs0: Vec<Frame> =
                             c.rs.iter()
@@ -551,7 +715,7 @@ fn gate_leaf(c: &RunCore, g: GateName) -> Vec<Row> {
                                 .cloned()
                                 .collect();
                         let rs2 = rs_insert(rs0, fr2);
-                        let mut tape = vec![TapeEntry::Bullet; 3];
+                        let mut tape = vec![bullet::<COMPOSED>(); 3];
                         tape.extend_from_slice(&c.tape[j + 1..]);
                         return det(
                             "recall",
@@ -567,32 +731,39 @@ fn gate_leaf(c: &RunCore, g: GateName) -> Vec<Row> {
                         );
                     }
                     // malformed re-entry arity: species error
-                    return err_full("recall-err", c);
+                    return err_full::<COMPOSED>("recall-err", c);
                 }
             }
-            let mine: Vec<&Frame> =
-                c.rs.iter()
-                    .filter(|f| f.gate == tag && f.instance == *i)
-                    .collect();
-            if !mine.is_empty() && bitfree.contains(&(tag, i)) {
-                // A live frame shadowing a bit-free record
-                return err_full("key-alias", c);
+            let mut first_mine: Option<&Frame> = None;
+            let mut multi_mine = false;
+            for f in c.rs.iter() {
+                if f.gate == tag && f.instance == *i {
+                    if first_mine.is_some() {
+                        multi_mine = true;
+                        break;
+                    }
+                    first_mine = Some(f);
+                }
             }
-            if !mine.is_empty() {
+            if let Some(mine0) = first_mine {
+                if key_in_bitfree() {
+                    // A live frame shadowing a bit-free record
+                    return err_full::<COMPOSED>("key-alias", c);
+                }
                 // Replay uses deep keyed lookup: rederive the
                 // instance's selection from its record wherever it sits
-                if mine.len() > 1 {
-                    return err_full("frame-conflict", c);
+                if multi_mine {
+                    return err_full::<COMPOSED>("frame-conflict", c);
                 }
-                let bp = mine[0].bit;
+                let bp = mine0.bit;
                 if j >= 3 {
-                    let mut tape = vec![TapeEntry::Bullet; bp as usize + 1];
+                    let mut tape = vec![bullet::<COMPOSED>(); bp as usize + 1];
                     tape.push(TapeEntry::Alpha(
                         Alpha {
                             gate: tag,
                             instance: i.clone(),
                             bit: bp,
-                            epoch: mine[0].epoch.clone(),
+                            epoch: mine0.epoch.clone(),
                         }
                         .into(),
                     ));
@@ -603,20 +774,19 @@ fn gate_leaf(c: &RunCore, g: GateName) -> Vec<Row> {
                     );
                 }
                 // under-applied re-seek: out of scope
-                return err_full("replay-err", c);
+                return err_full::<COMPOSED>("replay-err", c);
             }
-            if dead.contains(&(tag, i)) {
+            if !c.ks.is_empty() && ks_dead_keys(&c.ks).contains(&(tag, i)) {
                 // The refire guard makes one-fire-per-instance a
                 // machine invariant, typed, never silent
-                return err_full("refire", c);
+                return err_full::<COMPOSED>("refire", c);
             }
             // fresh invocation: call
-            let mut tape = vec![
-                TapeEntry::Gam(g),
-                TapeEntry::Bullet,
-                TapeEntry::Bullet,
-                TapeEntry::Mu(g),
-            ];
+            let mut tape = Vec::with_capacity(3 + c.tape.len());
+            tape.push(TapeEntry::Gam(g));
+            tape.push(bullet::<COMPOSED>());
+            tape.push(bullet::<COMPOSED>());
+            tape.push(TapeEntry::Mu(g));
             tape.extend_from_slice(&c.tape[1..]);
             det(
                 "call",
@@ -628,7 +798,7 @@ fn gate_leaf(c: &RunCore, g: GateName) -> Vec<Row> {
                 // Leaf = gamma = answer, bit in {0, 1}:
                 // typed, never an assert
                 if *gg != *ag || *ag != g || *bit > 1 {
-                    return err_full("species-ans", c);
+                    return err_full::<COMPOSED>("species-ans", c);
                 }
                 return det(
                     "anshead",
@@ -647,41 +817,51 @@ fn gate_leaf(c: &RunCore, g: GateName) -> Vec<Row> {
                 );
             }
             // an answer, ticket, or value without its classifier shape
-            err_full("species-leaf", c)
+            err_full::<COMPOSED>("species-leaf", c)
         }
         // unapplied constant meets a classifier: neutral value
-        Some(TapeEntry::Rho) => err_full("rootneutral", c),
-        Some(TapeEntry::Mu(_)) => err_full("species-neutral", c),
-        Some(_) => err_full("species-leaf", c),
-        None => vec![], // bare final
+        Some(TapeEntry::Rho) => err_full::<COMPOSED>("rootneutral", c),
+        Some(TapeEntry::Mu(_)) => err_full::<COMPOSED>("species-neutral", c),
+        Some(_) => err_full::<COMPOSED>("species-leaf", c),
+        None => StepRows::Empty, // bare final
     }
 }
 
-fn boundary(c: &RunCore, g: GateName, cert: Option<&CertEntries>) -> Vec<Row> {
-    if let Some(arr) = classify_arrival(&c.tape) {
+fn boundary<const COMPOSED: bool>(
+    c: &RunCore,
+    g: GateName,
+    cert: Option<&CertEntries>,
+) -> StepRows<Row> {
+    if let Some(arr) = classify_arrival::<COMPOSED>(&c.tape) {
         let (b, l, tail) = (arr.slot, arr.head, arr.tail);
         // The probe frame's gate kind must match the boundary's
         // gam (range disjointness over the raw state type)
         if arr.mu != g {
-            return err_full("species-mu", c);
+            return err_full::<COMPOSED>("species-mu", c);
         }
         // Deep W3 at the boundary: cargo-nested alpha bits and
-        // RS frame bits, one bit per key, else typed
-        let mut bits: HashMap<Key<'_>, u8> = HashMap::default();
-        let mut conflict = false;
-        match l {
-            ArrHead::Alpha(a) => note_bit((a.gate, &a.instance), a.bit, &mut bits, &mut conflict),
-            ArrHead::Lp(lp) => {
-                for e in &lp.slice {
-                    add_bits_log(e, &mut bits, &mut conflict);
+        // RS frame bits, one bit per key, else typed.
+        // Fast path: an Alpha head with empty RS has at most one key and
+        // cannot conflict.
+        if !(matches!(l, ArrHead::Alpha(_)) && c.rs.is_empty()) {
+            let mut bits: HashMap<Key<'_>, u8> = HashMap::default();
+            let mut conflict = false;
+            match l {
+                ArrHead::Alpha(a) => {
+                    note_bit((a.gate, &a.instance), a.bit, &mut bits, &mut conflict)
+                }
+                ArrHead::Lp(lp) => {
+                    for e in &lp.slice {
+                        add_bits_log(e, &mut bits, &mut conflict);
+                    }
                 }
             }
-        }
-        for f in &c.rs {
-            note_bit((f.gate, &f.instance), f.bit, &mut bits, &mut conflict);
-        }
-        if conflict {
-            return err_full("key-alias", c);
+            for f in &c.rs {
+                note_bit((f.gate, &f.instance), f.bit, &mut bits, &mut conflict);
+            }
+            if conflict {
+                return err_full::<COMPOSED>("key-alias", c);
+            }
         }
         // The fire is an encoded fibre: certified erasure with literal P/Q,
         // alpha decode, or retain whole.
@@ -698,7 +878,7 @@ fn boundary(c: &RunCore, g: GateName, cert: Option<&CertEntries>) -> Vec<Row> {
             };
             let (p, q): (Vec<&Frame>, Vec<&Frame>) = c.rs.iter().partition(in_pop);
             if p.iter().any(|f| f.bit != b) {
-                return err_full("pop-err", c);
+                return err_full::<COMPOSED>("pop-err", c);
             }
             // The bundle names only keys with
             // no surviving bit-carrying or answerable representation —
@@ -790,7 +970,7 @@ fn boundary(c: &RunCore, g: GateName, cert: Option<&CertEntries>) -> Vec<Row> {
             }
         } else {
             let ArrHead::Lp(lp) = l else {
-                return err_full("species", c); // unreachable: Alpha handled above
+                return err_full::<COMPOSED>("species", c); // unreachable: Alpha handled above
             };
             (
                 c.rs.clone(),
@@ -812,7 +992,7 @@ fn boundary(c: &RunCore, g: GateName, cert: Option<&CertEntries>) -> Vec<Row> {
         let (a0, a1) = (arm(0), arm(1));
         if g == GateName::H {
             let sign1 = if b == 0 { 1 } else { -1 };
-            return vec![
+            return StepRows::Two(
                 Row {
                     sign: 1,
                     dk: 1,
@@ -825,7 +1005,7 @@ fn boundary(c: &RunCore, g: GateName, cert: Option<&CertEntries>) -> Vec<Row> {
                     rule: "fire-h",
                     state: a1,
                 },
-            ];
+            );
         }
         // T is diagonal on the same clean spectator fibre: fire-t0 has
         // coefficient 1, fire-t1 has ω (edge_coefficient's job)
@@ -852,17 +1032,28 @@ fn boundary(c: &RunCore, g: GateName, cert: Option<&CertEntries>) -> Vec<Row> {
         );
     }
     // non-boolean arrival shapes at a gate boundary: species error
-    err_full("species", c)
+    err_full::<COMPOSED>("species", c)
 }
 
-fn root_arrival(c: &RunCore) -> Vec<Row> {
+fn root_arrival<const COMPOSED: bool>(c: &RunCore) -> StepRows<Row> {
+    let tape = if COMPOSED {
+        c.tape
+            .iter()
+            .map(|e| match e {
+                TapeEntry::BulletBa => TapeEntry::Bullet,
+                e => e.clone(),
+            })
+            .collect()
+    } else {
+        c.tape.clone()
+    };
     let residue = Residue::Root {
         log: c.log.clone(),
-        tape: c.tape.clone(),
+        tape,
         rs: c.rs.clone(),
         ks: c.ks.clone(),
     };
-    if let Some(rb) = classify_root(&c.tape) {
+    if let Some(rb) = classify_root::<COMPOSED>(&c.tape) {
         return det(
             "rootdone",
             KState::RunDone {
@@ -873,8 +1064,8 @@ fn root_arrival(c: &RunCore) -> Vec<Row> {
     }
     // I-shaped output: one lambda consumed, head = its own binder,
     // unapplied: arrival l . bullet . rho
-    if let [l, TapeEntry::Bullet, TapeEntry::Rho, ..] = c.tape.as_slice() {
-        if arr_head(l).is_some() {
+    if let [l, b1, TapeEntry::Rho, ..] = c.tape.as_slice() {
+        if is_bullet::<COMPOSED>(b1) && arr_head(l).is_some() {
             return det(
                 "rootdone",
                 KState::RunDone {
@@ -893,38 +1084,42 @@ fn root_arrival(c: &RunCore) -> Vec<Row> {
     )
 }
 
-fn classical_down(term: &Term, c: &RunCore, t: &Term) -> Result<Vec<Row>, Defect> {
+fn classical_down<const COMPOSED: bool>(
+    term: &Term,
+    c: &RunCore,
+    t: &Term,
+) -> Result<StepRows<Row>, Defect> {
     match t {
-        Term::App(..) => {
-            let mut path = c.path.clone();
-            path.push(Dir::F);
-            Ok(det(
-                "b1",
+        Term::App(..) => Ok(det(
+            "b1",
+            run_t(
+                c,
+                push_path(&c.path, Dir::F),
+                Vert::D,
+                c.log.clone(),
+                cons_tape(bullet::<COMPOSED>(), &c.tape),
+                None,
+            ),
+        )),
+        Term::Lam(_) => match c.tape.first() {
+            Some(b0) if is_bullet::<COMPOSED>(b0) => Ok(det(
+                "b2",
                 run_t(
                     c,
-                    path,
+                    push_path(&c.path, Dir::B),
                     Vert::D,
                     c.log.clone(),
-                    cons_tape(TapeEntry::Bullet, &c.tape),
+                    c.tape[1..].to_vec(),
                     None,
                 ),
-            ))
-        }
-        Term::Lam(_) => match c.tape.first() {
-            Some(TapeEntry::Bullet) => {
-                let mut path = c.path.clone();
-                path.push(Dir::B);
-                Ok(det(
-                    "b2",
-                    run_t(c, path, Vert::D, c.log.clone(), c.tape[1..].to_vec(), None),
-                ))
-            }
+            )),
             Some(TapeEntry::Lp(lp)) => {
-                let Some(bp) = binder_path(term, &lp.occ) else {
+                let Some(bp_len) = super::term::binder_prefix_len(term, &lp.occ) else {
                     return Err(Defect::UnboundVar);
                 };
-                if bp == c.path {
-                    let mut log = lp.slice.clone();
+                if &lp.occ[..bp_len] == c.path.as_slice() {
+                    let mut log = Vec::with_capacity(lp.slice.len() + c.log.len());
+                    log.extend_from_slice(&lp.slice);
                     log.extend_from_slice(&c.log);
                     Ok(det(
                         "bt2",
@@ -932,28 +1127,29 @@ fn classical_down(term: &Term, c: &RunCore, t: &Term) -> Result<Vec<Row>, Defect
                     ))
                 } else {
                     // foreign lp: the classical substrate's own final
-                    Ok(vec![])
+                    Ok(StepRows::Empty)
                 }
             }
             // too many head lambdas for the question: not a boolean
             Some(TapeEntry::Mu(_)) | Some(TapeEntry::Cmu { .. }) | Some(TapeEntry::Rho) => {
-                Ok(err_full("shape-err", c))
+                Ok(err_full::<COMPOSED>("shape-err", c))
             }
             // A gate token meeting a binder is a species failure.
             Some(TapeEntry::Gam(_))
             | Some(TapeEntry::Cgam(_))
             | Some(TapeEntry::Ans(..))
-            | Some(TapeEntry::Alpha(_)) => Ok(err_full("species-binder", c)),
-            _ => Ok(vec![]), // classical final
+            | Some(TapeEntry::Alpha(_)) => Ok(err_full::<COMPOSED>("species-binder", c)),
+            _ => Ok(StepRows::Empty), // classical final
         },
         Term::Var(_) => {
-            let Some(bp) = binder_path(term, &c.path) else {
+            let Some(bp_len) = super::term::binder_prefix_len(term, &c.path) else {
                 return Err(Defect::UnboundVar);
             };
-            let n = level(&c.path) - level(&bp);
+            let n = level(&c.path[bp_len..]);
             if c.log.len() < n {
                 return Err(Defect::LogUnderflow);
             }
+            let bp = c.path[..bp_len].to_vec();
             let lp = Lp::new(c.path.clone(), c.log[..n].to_vec());
             Ok(det(
                 "var",
@@ -968,18 +1164,18 @@ fn classical_down(term: &Term, c: &RunCore, t: &Term) -> Result<Vec<Row>, Defect
             ))
         }
         // a Gate leaf in D was consumed by the gate-leaf block
-        Term::Gate(_) => Ok(vec![]),
+        Term::Gate(_) => Ok(StepRows::Empty),
     }
 }
 
-fn classical_up(c: &RunCore) -> Vec<Row> {
+fn classical_up<const COMPOSED: bool>(c: &RunCore) -> StepRows<Row> {
     let Some(&last) = c.path.last() else {
-        return vec![]; // root arrivals were handled above
+        return StepRows::Empty; // root arrivals were handled above
     };
     let parent = &c.path[..c.path.len() - 1];
     match last {
         Dir::F => match c.tape.first() {
-            Some(TapeEntry::Bullet) => det(
+            Some(b0) if is_bullet::<COMPOSED>(b0) => det(
                 "b3",
                 run_t(
                     c,
@@ -996,8 +1192,8 @@ fn classical_up(c: &RunCore) -> Vec<Row> {
             Some(TapeEntry::Cgam(g)) => arg_row(c, parent, LogEntry::Cgam(g.clone())),
             Some(TapeEntry::Alpha(a)) => arg_row(c, parent, LogEntry::Alpha(a.clone())),
             // Mu, rho, and answer heads have no transport rule.
-            Some(_) => err_full("species-transport", c),
-            None => vec![],
+            Some(_) => err_full::<COMPOSED>("species-transport", c),
+            None => StepRows::Empty,
         },
         Dir::B => det(
             "b4",
@@ -1006,7 +1202,7 @@ fn classical_up(c: &RunCore) -> Vec<Row> {
                 parent.to_vec(),
                 Vert::U,
                 c.log.clone(),
-                cons_tape(TapeEntry::Bullet, &c.tape),
+                cons_tape(bullet::<COMPOSED>(), &c.tape),
                 None,
             ),
         ),
@@ -1017,19 +1213,17 @@ fn classical_up(c: &RunCore) -> Vec<Row> {
             Some(LogEntry::Lp(lp)) => bt1_row(c, parent, TapeEntry::Lp(lp.clone())),
             Some(LogEntry::Alpha(a)) => bt1_row(c, parent, TapeEntry::Alpha(a.clone())),
             Some(LogEntry::Rbl(r)) => bt1_row(c, parent, TapeEntry::Rbl(r.clone())),
-            Some(LogEntry::Gam(_)) | Some(LogEntry::Cgam(_)) | None => vec![],
+            Some(LogEntry::Gam(_)) | Some(LogEntry::Cgam(_)) | None => StepRows::Empty,
         },
     }
 }
 
-fn arg_row(c: &RunCore, parent: &[Dir], head: LogEntry) -> Vec<Row> {
-    let mut path = parent.to_vec();
-    path.push(Dir::A);
+fn arg_row(c: &RunCore, parent: &[Dir], head: LogEntry) -> StepRows<Row> {
     det(
         "arg",
         run_t(
             c,
-            path,
+            push_path(parent, Dir::A),
             Vert::D,
             cons_log(head, &c.log),
             c.tape[1..].to_vec(),
@@ -1038,14 +1232,12 @@ fn arg_row(c: &RunCore, parent: &[Dir], head: LogEntry) -> Vec<Row> {
     )
 }
 
-fn bt1_row(c: &RunCore, parent: &[Dir], head: TapeEntry) -> Vec<Row> {
-    let mut path = parent.to_vec();
-    path.push(Dir::F);
+fn bt1_row(c: &RunCore, parent: &[Dir], head: TapeEntry) -> StepRows<Row> {
     det(
         "bt1",
         run_t(
             c,
-            path,
+            push_path(parent, Dir::F),
             Vert::D,
             c.log[1..].to_vec(),
             cons_tape(head, &c.tape),
@@ -1058,8 +1250,20 @@ fn bt1_row(c: &RunCore, parent: &[Dir], head: TapeEntry) -> Vec<Row> {
 // Exact-Dw evolution (`dw_machine.py`).
 
 /// The exact edge coefficient for one row: `sign / √2^dk`, times ω on
-/// `fire-t1`.
+/// `fire-t1`. Fast-pathed for the five reachable `(sign, dk, fire-t1)` cases.
+#[inline]
 pub fn edge_coefficient(sign: i8, dk: u8, rule: &str) -> Option<Amp> {
+    if rule != "fire-t1" {
+        match (sign < 0, dk) {
+            (false, 0) => return Some(Amp::ONE),
+            (true, 0) => return Some(Amp::NEG_ONE),
+            (false, 1) => return Some(Amp::INV_SQRT2),
+            (true, 1) => return Some(Amp::NEG_INV_SQRT2),
+            _ => {}
+        }
+    } else if sign >= 0 && dk == 0 {
+        return Some(Amp::OMEGA);
+    }
     let mut coefficient = if sign < 0 { Amp::ONE.neg()? } else { Amp::ONE };
     for _ in 0..dk {
         coefficient = coefficient.div_sqrt2()?;

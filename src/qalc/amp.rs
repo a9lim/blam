@@ -45,6 +45,30 @@ impl Amp {
     pub const ONE: Amp = Amp(Dw::ONE);
     /// ω, the T-gate phase.
     pub const OMEGA: Amp = Amp(Dw::OMEGA);
+    /// −1.
+    pub(crate) const NEG_ONE: Amp = Amp(Dw {
+        a: -1,
+        b: 0,
+        c: 0,
+        d: 0,
+        k: 0,
+    });
+    /// 1/√2 (canonical: k = 1, a = 1).
+    pub(crate) const INV_SQRT2: Amp = Amp(Dw {
+        a: 1,
+        b: 0,
+        c: 0,
+        d: 0,
+        k: 1,
+    });
+    /// −1/√2 (canonical: k = 1, a = −1).
+    pub(crate) const NEG_INV_SQRT2: Amp = Amp(Dw {
+        a: -1,
+        b: 0,
+        c: 0,
+        d: 0,
+        k: 1,
+    });
 
     /// Strict decode: accept exactly the canonical representation.
     pub fn from_parts_strict(
@@ -82,39 +106,82 @@ impl Amp {
         v.map(|v| Amp(v.reduce()))
     }
 
+    #[inline]
     pub fn add(self, o: Amp) -> Option<Amp> {
+        if o.0.is_zero() {
+            return Some(self);
+        }
+        if self.0.is_zero() {
+            return Some(o);
+        }
         Self::wrap(self.0.add(o.0))
     }
 
+    #[inline]
     pub fn sub(self, o: Amp) -> Option<Amp> {
+        if o.0.is_zero() {
+            return Some(self);
+        }
         Self::wrap(self.0.sub(o.0))
     }
 
+    #[inline]
     pub fn mul(self, o: Amp) -> Option<Amp> {
-        // Dw::mul already reduces; the wrap's defensive reduce is a
-        // no-op on its output and keeps the invariant local to read.
-        Self::wrap(self.0.mul(o.0))
+        if self.0 == Dw::ONE {
+            return Some(o);
+        }
+        if o.0 == Dw::ONE {
+            return Some(self);
+        }
+        if self.0.is_zero() || o.0.is_zero() {
+            return Some(Amp::ZERO);
+        }
+        // Dw::mul already returns reduced canonical form.
+        self.0.mul(o.0).map(Amp)
     }
 
     /// ×ω — the T phase.
+    #[inline]
     pub fn mul_omega(self) -> Option<Amp> {
+        if self.0.is_zero() {
+            return Some(Amp::ZERO);
+        }
         Self::wrap(self.0.mul_omega())
     }
 
+    #[inline]
     pub fn div_sqrt2(self) -> Option<Amp> {
+        if self.0.is_zero() {
+            return Some(Amp::ZERO);
+        }
         Self::wrap(self.0.div_sqrt2())
     }
 
+    #[inline]
     pub fn neg(self) -> Option<Amp> {
+        if self.0.is_zero() {
+            return Some(Amp::ZERO);
+        }
         Self::wrap(self.0.neg())
     }
 
+    #[inline]
     pub fn conj(self) -> Option<Amp> {
+        if self.0.is_zero() || self.0 == Dw::ONE {
+            return Some(self);
+        }
         Self::wrap(self.0.conj())
     }
 
     /// |z|² — always real.
+    #[inline]
     pub fn norm_sq(self) -> Option<Amp> {
+        if self.0 == Dw::ONE {
+            return Some(Amp::ONE);
+        }
+        if self.0.is_zero() {
+            return Some(Amp::ZERO);
+        }
         Self::wrap(self.0.norm_sq())
     }
 }

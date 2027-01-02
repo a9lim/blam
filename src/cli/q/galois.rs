@@ -91,35 +91,43 @@ impl CappedWitnesses {
 /// why it lives here and why neither sector keeps a fixed-k alias.
 fn consumed_mentions(enc: u64, len: u8, k: u32) -> u8 {
     let mut mask = 0u8;
-    let mut stack: Vec<u32> = vec![0];
-    let mut j = len as i32 - 2 * k as i32 - 1; // next bit (msb-first walk)
-    while let Some(d) = stack.pop() {
-        let b0 = enc >> j & 1;
-        j -= 1;
-        if b0 == 0 {
-            let b1 = enc >> j & 1;
-            j -= 1;
-            if b1 == 0 {
-                stack.push(d + 1); // 00: λ body
+    let mut stack = [0u32; 64];
+    stack[0] = 0;
+    let mut sp = 1usize;
+    let body_len = u32::from(len) - 2 * k;
+    let mut bits = if body_len == 64 {
+        enc
+    } else {
+        enc << (64 - body_len)
+    };
+    let mut left = body_len;
+    while sp > 0 {
+        sp -= 1;
+        let d = stack[sp];
+        if (bits as i64) >= 0 {
+            let is_app = (bits & (1u64 << 62)) != 0;
+            bits <<= 2;
+            left -= 2;
+            if !is_app {
+                stack[sp] = d + 1;
+                sp += 1;
             } else {
-                stack.push(d); // 01: two subterms at this depth
-                stack.push(d);
+                stack[sp] = d;
+                stack[sp + 1] = d;
+                sp += 2;
             }
         } else {
-            // 1^i 0: variable of index i.
-            let mut i = 1u32;
-            while enc >> j & 1 == 1 {
-                i += 1;
-                j -= 1;
-            }
-            j -= 1; // the terminating 0
+            let i = bits.leading_ones();
+            let consumed = i + 1;
+            bits = if consumed == 64 { 0 } else { bits << consumed };
+            left -= consumed;
             if i > d {
                 debug_assert!(i - d <= k, "closedness bounds free indices by k");
                 mask |= 1 << (i - d - 1);
             }
         }
     }
-    debug_assert_eq!(j, -1, "walk must consume the encoding exactly");
+    debug_assert_eq!(left, 0, "walk must consume the encoding exactly");
     mask
 }
 
@@ -250,7 +258,7 @@ mod idiom {
         let summary = run_and_summarize(
             m,
             pool,
-            &QProgram::new(enc, len, None, &FROZEN).expect("enumerator emits valid terms"),
+            &QProgram::from_enumerated(enc, len, None, &FROZEN),
             budget,
             leaves,
         );
@@ -262,7 +270,7 @@ mod idiom {
                     t.halt_n += 1;
                     t.success.add(leaf.mass);
                     if let Some(mv) = leaf.mass {
-                        if !is_dyadic(mv) {
+                        if mv != blam::quantum::scalar::Dw::ONE && !is_dyadic(mv) {
                             t.nondyadic_leaves += 1;
                             nondyadic_here = true;
                         }
@@ -812,7 +820,7 @@ mod complement {
         let summary = run_and_summarize(
             m,
             pool,
-            &QProgram::new(enc, len, None, &FROZEN).expect("enumerator emits valid terms"),
+            &QProgram::from_enumerated(enc, len, None, &FROZEN),
             budget,
             leaves,
         );
@@ -831,7 +839,7 @@ mod complement {
                         t.deferred.add(leaf.mass);
                     }
                     if let Some(mv) = leaf.mass {
-                        if !is_dyadic(mv) {
+                        if mv != blam::quantum::scalar::Dw::ONE && !is_dyadic(mv) {
                             t.nondyadic_leaves += 1;
                             nondyadic_here = true;
                         }

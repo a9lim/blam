@@ -60,6 +60,13 @@ impl<T> Shared<T> {
     pub fn ptr_eq(left: &Self, right: &Self) -> bool {
         Arc::ptr_eq(&left.0, &right.0)
     }
+
+    /// Raw allocation pointer (for pointer-keyed memoization tables whose
+    /// lifetime is strictly bounded by references to the `Shared` handles).
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const T {
+        &self.0.value as *const T
+    }
 }
 
 impl<T: Clone> Shared<T> {

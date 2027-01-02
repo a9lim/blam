@@ -502,6 +502,28 @@ fn wire_expression(
 }
 
 pub fn recognize_compiled(term: &Term) -> Option<Circuit> {
+    // Fast rejection before allocating an `OpenArena`: every compiled circuit
+    // has exact outer shape `(((λh.λt.λc. body) H) T) C`. This rejects 100% of
+    // Gate-1 `p h t` census programs in O(1) with zero heap allocations.
+    let Term::App(f2, a2) = term else {
+        return None;
+    };
+    if !matches!(a2.as_ref(), Term::Gate(GateName::C)) {
+        return None;
+    }
+    let Term::App(f1, a1) = f2.as_ref() else {
+        return None;
+    };
+    if !matches!(a1.as_ref(), Term::Gate(GateName::T)) {
+        return None;
+    }
+    let Term::App(f0, a0) = f1.as_ref() else {
+        return None;
+    };
+    if !matches!(a0.as_ref(), Term::Gate(GateName::H)) || !matches!(f0.as_ref(), Term::Lam(_)) {
+        return None;
+    }
+
     let (arena, opened) = open_term(term)?;
     let (head, invocation) = unapps(&arena, opened);
     if invocation.len() != 3

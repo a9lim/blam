@@ -75,8 +75,46 @@
 //!     materialized ports — declared looseness that only adds traces.
 
 use super::odd::{step_h, step_meas, step_t};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::classical::escalation::mix;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
+
+#[derive(Default)]
+struct FastH(u64);
+impl Hasher for FastH {
+    #[inline]
+    fn finish(&self) -> u64 {
+        mix(self.0)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(7) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.0 = self.0.rotate_left(7) ^ u64::from(n);
+    }
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.0 = self.0.rotate_left(9) ^ u64::from(n);
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.0 = self.0.rotate_left(13) ^ u64::from(n);
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = self.0.rotate_left(13) ^ n;
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0 = self.0.rotate_left(13) ^ (n as u64);
+    }
+}
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastH>>;
+type FastSet<T> = HashSet<T, BuildHasherDefault<FastH>>;
 
 pub type NodeId = u32;
 /// Index into a summary's port table.
@@ -88,7 +126,7 @@ pub type PortId = u8;
 pub type BindId = u16;
 
 /// Capability half of the interface protocol (SPEC-ODDMIN §4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cap {
     None,
     Cur,
@@ -97,7 +135,7 @@ pub enum Cap {
 /// Net effect of a seam on the distinguished lineage, relative to
 /// the entry generation (the β ruling). One or many advances
 /// invalidate alike; composite histories collapse to the net letter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CapAction {
     Keep,
     Create,
@@ -107,7 +145,7 @@ pub enum CapAction {
 
 /// The complete capability relation carried by both interface
 /// directions (the γ ruling).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CapRel {
     pub cap_in: Cap,
     pub action: CapAction,
@@ -126,7 +164,7 @@ impl CapRel {
 /// binder rebasing (Free(1) → Formal(p), Free(i+1) → Free(i));
 /// `app_ref` substitutes only Formal(p) and never shifts ambient
 /// indices. `Received` targets a value bound by a `RetIn`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CallTarget {
     Free(u8),
     Formal(PortId),
@@ -135,14 +173,14 @@ pub enum CallTarget {
 
 /// Distinguished-lineage role of a handle value. Staleness is
 /// carried by the cap at seams, not by the head.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
     DCur,
     Other,
 }
 
 /// The five frozen-signature primitives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Which {
     H,
     T,
@@ -155,7 +193,7 @@ pub enum Which {
 /// H/T/Meas row. Naming them separately is what lets `Cont::PrimArg`
 /// and the two rows below be total (the row used to carry `Which`
 /// and end in `unreachable!()` arms for `New`/`Cnot`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum UnaryPrim {
     H,
     T,
@@ -167,7 +205,7 @@ enum UnaryPrim {
 /// forces both cnot arguments left-to-right only at completion).
 /// `Neutral` is rigid-rooted; `spine: None` is a bare rigid formal,
 /// `Some(p)` a spine subgraph normalized left-to-right at NF time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Head {
     Lam {
         apply: PortId,
@@ -203,7 +241,7 @@ pub enum Head {
 /// split on is only consumed at USE sites — where the value dispatch
 /// case-splits anyway. Specific patterns remain in the schema for
 /// checker-side matching and future precision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HeadPat {
     Any,
     Lam,
@@ -214,7 +252,7 @@ pub enum HeadPat {
 
 /// Edge labels: projected distinguished-lineage effects plus the
 /// interface letters. Non-D effects are erased (no τ letter).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Label {
     NewD,
     HD,
@@ -245,7 +283,7 @@ pub enum Label {
 
 /// A colored interaction NFA. `entry` is the evaluation root;
 /// `ports` are the named subgraph roots (apply/spine targets).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Summary {
     pub node_count: u32,
     pub edges: Vec<(NodeId, Label, NodeId)>,
@@ -256,100 +294,167 @@ pub struct Summary {
 impl Summary {
     /// Roots in canonical order: entry first, then ports by index.
     fn roots(&self) -> Vec<NodeId> {
-        let mut r = vec![self.entry];
+        let mut r = Vec::with_capacity(1 + self.ports.len());
+        r.push(self.entry);
         r.extend(&self.ports);
         r
     }
 
-    /// Restrict to nodes reachable from the roots (edge-forward).
+    /// Restrict to nodes reachable from the roots (edge-forward), using dense
+    /// CSR adjacency and a dense remap array instead of B-trees.
     fn reachable(&self) -> Summary {
-        let mut succ: BTreeMap<NodeId, Vec<(Label, NodeId)>> = BTreeMap::new();
+        let n = self.node_count as usize;
+        let mut deg = vec![0usize; n + 1];
+        for &(a, _, _) in &self.edges {
+            deg[a as usize + 1] += 1;
+        }
+        for i in 1..=n {
+            deg[i] += deg[i - 1];
+        }
+        let mut cur = deg[..n].to_vec();
+        let mut adj = vec![0u32; self.edges.len()];
+        for &(a, _, b) in &self.edges {
+            let pos = cur[a as usize];
+            adj[pos] = b;
+            cur[a as usize] = pos + 1;
+        }
+        let mut seen = vec![false; n];
+        let mut queue: Vec<NodeId> = Vec::with_capacity(n);
+        let push_root = |r: NodeId, seen: &mut [bool], queue: &mut Vec<NodeId>| {
+            if !seen[r as usize] {
+                seen[r as usize] = true;
+                queue.push(r);
+            }
+        };
+        push_root(self.entry, &mut seen, &mut queue);
+        for &p in &self.ports {
+            push_root(p, &mut seen, &mut queue);
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head] as usize;
+            head += 1;
+            for &b in &adj[deg[u]..deg[u + 1]] {
+                if !seen[b as usize] {
+                    seen[b as usize] = true;
+                    queue.push(b);
+                }
+            }
+        }
+        // Assign new IDs in ascending old-node order (matching BTreeSet order).
+        let mut remap = vec![u32::MAX; n];
+        let mut next = 0u32;
+        for (old, &s) in seen.iter().enumerate() {
+            if s {
+                remap[old] = next;
+                next += 1;
+            }
+        }
+        let mut edges = Vec::with_capacity(self.edges.len());
         for &(a, l, b) in &self.edges {
-            succ.entry(a).or_default().push((l, b));
-        }
-        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
-        let mut queue: VecDeque<NodeId> = self.roots().into();
-        while let Some(n) = queue.pop_front() {
-            if !seen.insert(n) {
-                continue;
-            }
-            for &(_, b) in succ.get(&n).into_iter().flatten() {
-                queue.push_back(b);
+            let ra = remap[a as usize];
+            let rb = remap[b as usize];
+            if ra != u32::MAX && rb != u32::MAX {
+                edges.push((ra, l, rb));
             }
         }
-        let remap: BTreeMap<NodeId, NodeId> = seen
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| (old, new as NodeId))
-            .collect();
         Summary {
-            node_count: remap.len() as u32,
-            edges: self
-                .edges
-                .iter()
-                .filter(|(a, _, b)| remap.contains_key(a) && remap.contains_key(b))
-                .map(|&(a, l, b)| (remap[&a], l, remap[&b]))
-                .collect(),
-            entry: remap[&self.entry],
-            ports: self.ports.iter().map(|p| remap[p]).collect(),
+            node_count: next,
+            edges,
+            entry: remap[self.entry as usize],
+            ports: self.ports.iter().map(|&p| remap[p as usize]).collect(),
         }
     }
 
-    /// Bisimulation quotient by partition refinement. The initial
-    /// partition separates nodes by root role (which of entry /
-    /// ports point at them) so port structure survives; refinement
-    /// splits by the set of (label, target-class) signatures.
+    /// Bisimulation quotient by partition refinement. Uses flat CSR outgoing
+    /// adjacency and a single reused signature buffer per iteration (zero
+    /// per-node heap allocations).
     fn quotient(&self) -> Summary {
         let g = self.reachable();
-        // Root-role color: bitset over (entry, port 0, port 1, ...).
-        // Trusted code must never silently alias roles — the u64
-        // bitset caps the port table (see `MAX_PORTS`), so enforce it.
+        let n = g.node_count as usize;
         assert!(g.ports.len() <= MAX_PORTS, "port table exceeds role bitset");
-        let mut color: Vec<u64> = vec![0; g.node_count as usize];
-        for (bit, r) in g.roots().into_iter().enumerate() {
-            color[r as usize] |= 1u64 << bit;
+        let mut color: Vec<u64> = vec![0; n];
+        color[g.entry as usize] |= 1u64;
+        for (idx, &p) in g.ports.iter().enumerate() {
+            color[p as usize] |= 1u64 << (idx + 1);
         }
-        // Distinct colors, ranked once: the initial class of a node is
-        // its color's rank. (Rebuilding the color set inside the
-        // per-node map made this O(n² log n) — 16.3% of the w=28 run
-        // that measured it.)
-        let ranks: BTreeMap<u64, u32> = color
+        let mut uniq_colors: Vec<u64> = color.clone();
+        uniq_colors.sort_unstable();
+        uniq_colors.dedup();
+        let mut class: Vec<u32> = color
             .iter()
-            .copied()
-            .collect::<BTreeSet<u64>>()
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| (c, i as u32))
+            .map(|c| uniq_colors.binary_search(c).unwrap() as u32)
             .collect();
-        let mut class: Vec<u32> = color.iter().map(|c| ranks[c]).collect();
-        type Sig = (u32, BTreeSet<(Label, u32)>);
+
+        // CSR outgoing edges of `g` by source node.
+        let mut off = vec![0usize; n + 1];
+        for &(a, _, _) in &g.edges {
+            off[a as usize + 1] += 1;
+        }
+        for i in 1..=n {
+            off[i] += off[i - 1];
+        }
+        let mut cur = off[..n].to_vec();
+        let mut out_edges: Vec<(Label, NodeId)> = vec![(Label::Eps, 0); g.edges.len()];
+        for &(a, l, b) in &g.edges {
+            let pos = cur[a as usize];
+            out_edges[pos] = (l, b);
+            cur[a as usize] = pos + 1;
+        }
+
+        let mut sig_buf: Vec<(Label, u32)> = Vec::with_capacity(g.edges.len());
+        let mut spans: Vec<(usize, usize)> = vec![(0, 0); n];
+        let mut new_class: Vec<u32> = vec![0; n];
         loop {
-            let mut sig: Vec<Sig> = (0..g.node_count as usize)
-                .map(|n| (class[n], BTreeSet::new()))
-                .collect();
-            for &(a, l, b) in &g.edges {
-                sig[a as usize].1.insert((l, class[b as usize]));
+            sig_buf.clear();
+            for u in 0..n {
+                let start = sig_buf.len();
+                for &(l, b) in &out_edges[off[u]..off[u + 1]] {
+                    sig_buf.push((l, class[b as usize]));
+                }
+                let slice = &mut sig_buf[start..];
+                slice.sort_unstable();
+                // Dedup in place at tail of sig_buf.
+                let mut write = start;
+                for read in start..sig_buf.len() {
+                    if write == start || sig_buf[read] != sig_buf[write - 1] {
+                        sig_buf[write] = sig_buf[read];
+                        write += 1;
+                    }
+                }
+                sig_buf.truncate(write);
+                spans[u] = (start, write);
             }
-            let mut renum: BTreeMap<&Sig, u32> = BTreeMap::new();
-            for s in &sig {
+            type SigKey<'a> = (u32, &'a [(Label, u32)]);
+            let mut renum: FastMap<SigKey<'_>, u32> =
+                FastMap::with_capacity_and_hasher(n, Default::default());
+            let mut changed = false;
+            for u in 0..n {
+                let (s, e) = spans[u];
+                let key = (class[u], &sig_buf[s..e]);
                 let next = renum.len() as u32;
-                renum.entry(s).or_insert(next);
+                let id = *renum.entry(key).or_insert(next);
+                new_class[u] = id;
+                if id != class[u] {
+                    changed = true;
+                }
             }
-            let new_class: Vec<u32> = sig.iter().map(|s| renum[s]).collect();
-            if new_class == class {
+            if !changed {
                 break;
             }
-            class = new_class;
+            std::mem::swap(&mut class, &mut new_class);
         }
         let class_count = class.iter().copied().max().map_or(0, |m| m + 1);
-        let edges: BTreeSet<(NodeId, Label, NodeId)> = g
+        let mut edges: Vec<(NodeId, Label, NodeId)> = g
             .edges
             .iter()
             .map(|&(a, l, b)| (class[a as usize], l, class[b as usize]))
             .collect();
+        edges.sort_unstable();
+        edges.dedup();
         Summary {
             node_count: class_count,
-            edges: edges.into_iter().collect(),
+            edges,
             entry: class[g.entry as usize],
             ports: g.ports.iter().map(|&p| class[p as usize]).collect(),
         }
@@ -357,42 +462,51 @@ impl Summary {
 
     /// Canonical form: quotient, then deterministic BFS relabeling
     /// from the roots with edges visited in sorted label order, then
-    /// sorted edge list. Idempotent; bisimilar machines with equal
-    /// port arity canonicalize byte-equal. BindIds are NOT renumbered
-    /// here (they are semantic identities within the summary); the
-    /// transfers mint them in deterministic order.
+    /// sorted edge list.
     pub fn canon(&self) -> Summary {
         let g = self.quotient();
-        let mut succ: BTreeMap<NodeId, BTreeSet<(Label, NodeId)>> = BTreeMap::new();
-        for &(a, l, b) in &g.edges {
-            succ.entry(a).or_default().insert((l, b));
+        let n = g.node_count as usize;
+        // `g.edges` is already sorted & deduplicated by `(a, l, b)`, so each
+        // source node's slice is contiguous and already in sorted `(l, b)` order.
+        let mut off = vec![0usize; n + 1];
+        for &(a, _, _) in &g.edges {
+            off[a as usize + 1] += 1;
         }
-        let mut order: BTreeMap<NodeId, NodeId> = BTreeMap::new();
-        let mut queue: VecDeque<NodeId> = g.roots().into();
-        while let Some(n) = queue.pop_front() {
-            if order.contains_key(&n) {
+        for i in 1..=n {
+            off[i] += off[i - 1];
+        }
+        let mut order: Vec<NodeId> = vec![u32::MAX; n];
+        let mut queue: Vec<NodeId> = Vec::with_capacity(n + g.ports.len() + 1);
+        queue.push(g.entry);
+        queue.extend(&g.ports);
+        let mut next = 0u32;
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head] as usize;
+            head += 1;
+            if order[u] != u32::MAX {
                 continue;
             }
-            let next = order.len() as NodeId;
-            order.insert(n, next);
-            for &(_, b) in succ.get(&n).into_iter().flatten() {
-                if !order.contains_key(&b) {
-                    queue.push_back(b);
+            order[u] = next;
+            next += 1;
+            for &(_, _, b) in &g.edges[off[u]..off[u + 1]] {
+                if order[b as usize] == u32::MAX {
+                    queue.push(b);
                 }
             }
         }
         let mut edges: Vec<(NodeId, Label, NodeId)> = g
             .edges
             .iter()
-            .map(|&(a, l, b)| (order[&a], l, order[&b]))
+            .map(|&(a, l, b)| (order[a as usize], l, order[b as usize]))
             .collect();
-        edges.sort();
+        edges.sort_unstable();
         edges.dedup();
         Summary {
             node_count: g.node_count,
             edges,
-            entry: order[&g.entry],
-            ports: g.ports.iter().map(|p| order[p]).collect(),
+            entry: order[g.entry as usize],
+            ports: g.ports.iter().map(|&p| order[p as usize]).collect(),
         }
     }
 }
@@ -495,24 +609,58 @@ fn product_letter(l: Label) -> Option<Label> {
     }
 }
 
-/// Core of the accept product: reachability over (node, D-state)
-/// from the given roots, stepping with `d_step`.
-fn accept_product(s: &Summary, ma: &MaskAutomaton, roots: &[NodeId]) -> bool {
-    let mut succ: BTreeMap<NodeId, Vec<(Label, NodeId)>> = BTreeMap::new();
-    for &(a, l, b) in &s.edges {
-        succ.entry(a).or_default().push((l, b));
+#[inline(always)]
+fn dstate_bit(d: DState) -> u32 {
+    match d {
+        DState::Absent => 1u32 << 0,
+        DState::Live(m) => 1u32 << (1 + m as u32),
+        DState::Retired => 1u32 << 31,
     }
-    let mut seen: BTreeSet<(NodeId, DState)> = BTreeSet::new();
-    let mut queue: VecDeque<(NodeId, DState)> =
-        roots.iter().map(|&r| (r, DState::Absent)).collect();
-    while let Some((n, d)) = queue.pop_front() {
-        if !seen.insert((n, d)) {
-            continue;
+}
+
+/// Core of the accept product: reachability over (node, D-state)
+/// from the given roots, stepping with `d_step`, using dense CSR adjacency
+/// and a 32-bit state bitmask per node.
+fn accept_product(s: &Summary, ma: &MaskAutomaton, roots: &[NodeId]) -> bool {
+    debug_assert!(ma.masks.len() <= 30);
+    let n = s.node_count as usize;
+    let mut off = vec![0usize; n + 1];
+    for &(a, _, _) in &s.edges {
+        off[a as usize + 1] += 1;
+    }
+    for i in 1..=n {
+        off[i] += off[i - 1];
+    }
+    let mut cur = off[..n].to_vec();
+    let mut adj: Vec<(Option<Label>, NodeId)> = vec![(None, 0); s.edges.len()];
+    for &(a, l, b) in &s.edges {
+        let pos = cur[a as usize];
+        adj[pos] = (product_letter(l), b);
+        cur[a as usize] = pos + 1;
+    }
+    let mut seen: Vec<u32> = vec![0; n];
+    let mut queue: Vec<(NodeId, DState)> = Vec::with_capacity(roots.len() * 2);
+    for &r in roots {
+        let bit = dstate_bit(DState::Absent);
+        if seen[r as usize] & bit == 0 {
+            seen[r as usize] |= bit;
+            queue.push((r, DState::Absent));
         }
-        for &(l, b) in succ.get(&n).into_iter().flatten() {
-            match d_step(ma, product_letter(l), d) {
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (u, d) = queue[head];
+        head += 1;
+        for &(l, b) in &adj[off[u as usize]..off[u as usize + 1]] {
+            match d_step(ma, l, d) {
                 DStep::Accept => return true,
-                DStep::Go(d2) => queue.push_back((b, d2)),
+                DStep::Go(d2) => {
+                    let bit = dstate_bit(d2);
+                    if seen[b as usize] & bit == 0 {
+                        seen[b as usize] |= bit;
+                        queue.push((b, d2));
+                    }
+                }
                 DStep::Dead => {}
             }
         }
@@ -725,7 +873,7 @@ pub enum Abort {
     UnrootedPort,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Side {
     F,
     A,
@@ -733,7 +881,7 @@ enum Side {
     Lib(u8),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Root {
     Entry,
     Port(PortId),
@@ -749,13 +897,13 @@ type ContId = u32;
 /// environment, an ambient-received behavior, or an extended neutral
 /// spine (structure only — spine arguments are normalized eagerly at
 /// extension time, mirroring qeval, and never re-walked).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CPort {
     Sub { side: Side, root: Root, env: EnvId },
     Spine(Option<CPortId>, CPortId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CHead {
     Lam {
         apply: CPortId,
@@ -777,14 +925,14 @@ enum CHead {
     PureWiden,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Val {
     head: CHead,
     cap: Cap,
 }
 
 /// Frame-relative net action bits (monotone; frames start empty).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct Net {
     created: bool,
     advanced: bool,
@@ -827,7 +975,7 @@ impl Net {
 
 /// Specialization environment: received-value bindings (may-sets)
 /// and formal-thunk substitutions, both keyed side-locally.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct Env {
     vals: BTreeMap<(Side, BindId), BTreeSet<ValId>>,
     thunks: BTreeMap<(Side, PortId), CPortId>,
@@ -836,7 +984,7 @@ struct Env {
 /// Defunctionalized continuations. `Match` resumes a caller at its
 /// RetIn branch node; the rest are the primitive rows and the NF
 /// driver protocol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Cont {
     /// Interface-only sentinel: frames explored for their symbolic
     /// interface (exposed ports), returning to no one.
@@ -960,7 +1108,7 @@ fn lib() -> &'static Lib {
 /// common nodes (measured as false accepts on the precision gates).
 /// Recursive re-entry with a stable continuation memoizes; unbounded
 /// continuation growth hits the state cap and aborts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Spec {
     cport: CPortId,
     node: NodeId,
@@ -981,15 +1129,15 @@ struct Composer<'a> {
     mode: Mode,
     // Interners (id order = creation order, hence acyclic).
     cports: Vec<CPort>,
-    cport_ids: BTreeMap<CPort, CPortId>,
+    cport_ids: FastMap<CPort, CPortId>,
     envs: Vec<Env>,
-    env_ids: BTreeMap<Env, EnvId>,
+    env_ids: FastMap<Env, EnvId>,
     vals: Vec<Val>,
-    val_ids: BTreeMap<Val, ValId>,
+    val_ids: FastMap<Val, ValId>,
     conts: Vec<Cont>,
-    cont_ids: BTreeMap<Cont, ContId>,
+    cont_ids: FastMap<Cont, ContId>,
     specs: Vec<Spec>,
-    spec_ids: BTreeMap<Spec, SpecId>,
+    spec_ids: FastMap<Spec, SpecId>,
     // Extra output nodes that are not Spec states (effect targets,
     // return terminals, symbolic branch nodes).
     extra_nodes: u32,
@@ -1001,21 +1149,21 @@ struct Composer<'a> {
     eps: Vec<(ONode, ONode)>,
     // Call-stack-erased pending/returns relation, keyed by entered
     // configuration.
-    pending: BTreeMap<(CPortId, ContId), Vec<Net>>,
-    returns: BTreeMap<(CPortId, ContId), Vec<Return>>,
-    delivered: BTreeSet<(ONode, ValId, Net, ContId)>,
+    pending: FastMap<(CPortId, ContId), Vec<Net>>,
+    returns: FastMap<(CPortId, ContId), Vec<Return>>,
+    delivered: FastSet<(ONode, ValId, Net, ContId)>,
     // Deterministic output bind minting: keyed by the symbolic site.
-    bind_ids: BTreeMap<(ONode, HeadPat, CapRel), BindId>,
+    bind_ids: FastMap<(ONode, HeadPat, CapRel), BindId>,
     // Free-reference analysis memo per subgraph root: (free received
     // binds, referenced formal ports). Environments captured into
     // ports are RESTRICTED to these — the closure-trimming that keeps
     // the specialization product and the port table finite in
     // practice.
-    refs_memo: BTreeMap<(Side, NodeId), (BTreeSet<BindId>, BTreeSet<PortId>)>,
+    refs_memo: FastMap<(Side, NodeId), (BTreeSet<BindId>, BTreeSet<PortId>)>,
     cport_depth: Vec<u32>,
     env_depth: Vec<u32>,
-    side_pure_memo: BTreeMap<(Side, NodeId), bool>,
-    cport_pure_memo: BTreeMap<CPortId, bool>,
+    side_pure_memo: FastMap<(Side, NodeId), bool>,
+    cport_pure_memo: FastMap<CPortId, bool>,
     unresolved_ambient: u64,
     // Worklists: unexplored spec states and pending deliveries (the
     // delivery engine is iterative — deep chains must not recurse).
@@ -1029,7 +1177,7 @@ struct Composer<'a> {
 type Return = (ONode, ValId, Net);
 
 /// Output node: a spec state or an extra node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ONode {
     S(SpecId),
     X(u32),
@@ -1086,27 +1234,27 @@ impl<'a> Composer<'a> {
             a_adj: adjacency(a),
             mode,
             cports: Vec::new(),
-            cport_ids: BTreeMap::new(),
+            cport_ids: FastMap::default(),
             envs: Vec::new(),
-            env_ids: BTreeMap::new(),
+            env_ids: FastMap::default(),
             vals: Vec::new(),
-            val_ids: BTreeMap::new(),
+            val_ids: FastMap::default(),
             conts: Vec::new(),
-            cont_ids: BTreeMap::new(),
+            cont_ids: FastMap::default(),
             specs: Vec::new(),
-            spec_ids: BTreeMap::new(),
+            spec_ids: FastMap::default(),
             extra_nodes: 0,
             out_edges: Vec::new(),
             eps: Vec::new(),
-            pending: BTreeMap::new(),
-            returns: BTreeMap::new(),
-            delivered: BTreeSet::new(),
-            bind_ids: BTreeMap::new(),
-            refs_memo: BTreeMap::new(),
+            pending: FastMap::default(),
+            returns: FastMap::default(),
+            delivered: FastSet::default(),
+            bind_ids: FastMap::default(),
+            refs_memo: FastMap::default(),
             cport_depth: Vec::new(),
             env_depth: Vec::new(),
-            side_pure_memo: BTreeMap::new(),
-            cport_pure_memo: BTreeMap::new(),
+            side_pure_memo: FastMap::default(),
+            cport_pure_memo: FastMap::default(),
             unresolved_ambient: 0,
             todo: VecDeque::new(),
             dq: VecDeque::new(),
@@ -1307,13 +1455,15 @@ impl<'a> Composer<'a> {
             .entry((cport, cont))
             .or_default()
             .push(inflight);
-        let known: Vec<Return> = self
-            .returns
-            .get(&(cport, cont))
-            .cloned()
-            .unwrap_or_default();
-        for (at, val, fnet) in known {
-            self.deliver(at, val, inflight.join(fnet), cont);
+        if self.aborted.is_none() {
+            if let Some(known) = self.returns.get(&(cport, cont)) {
+                for &(at, val, fnet) in known {
+                    let net = inflight.join(fnet);
+                    if self.delivered.insert((at, val, net, cont)) {
+                        self.dq.push_back((at, val, net, cont));
+                    }
+                }
+            }
         }
     }
 
@@ -1324,9 +1474,15 @@ impl<'a> Composer<'a> {
             .entry((cport, ctx))
             .or_default()
             .push((at, val, frame_net));
-        let waiting: Vec<Net> = self.pending.get(&(cport, ctx)).cloned().unwrap_or_default();
-        for inflight in waiting {
-            self.deliver(at, val, inflight.join(frame_net), ctx);
+        if self.aborted.is_none() {
+            if let Some(waiting) = self.pending.get(&(cport, ctx)) {
+                for &inflight in waiting {
+                    let net = inflight.join(frame_net);
+                    if self.delivered.insert((at, val, net, ctx)) {
+                        self.dq.push_back((at, val, net, ctx));
+                    }
+                }
+            }
         }
     }
 
@@ -2461,29 +2617,62 @@ impl<'a> Composer<'a> {
         let empty = self.intern_env(Env::default());
         let root = self.root_spec(root_cport, first, empty);
         let ma = mask_automaton();
-        let mut succ: BTreeMap<ONode, Vec<(Option<Label>, ONode)>> = BTreeMap::new();
+        debug_assert!(ma.masks.len() <= 30);
+        let nspecs = self.specs.len();
+        let total = nspecs + self.extra_nodes as usize;
+        let idx = |o: ONode| -> usize {
+            match o {
+                ONode::S(id) => id as usize,
+                ONode::X(x) => nspecs + x as usize,
+            }
+        };
+        let mut off = vec![0usize; total + 1];
+        for &(a, _, _) in &self.out_edges {
+            off[idx(a) + 1] += 1;
+        }
+        for &(a, _) in &self.eps {
+            off[idx(a) + 1] += 1;
+        }
+        for i in 1..=total {
+            off[i] += off[i - 1];
+        }
+        let mut cur = off[..total].to_vec();
+        let mut adj: Vec<(Option<Label>, u32)> = vec![(None, 0); off[total]];
         for &(a, l, b) in &self.out_edges {
             let lab = match l {
                 PreLabel::Eff(Label::Eps) => None,
                 PreLabel::Eff(e) => Some(e),
                 _ => None,
             };
-            succ.entry(a).or_default().push((lab, b));
+            let u = idx(a);
+            let pos = cur[u];
+            adj[pos] = (lab, idx(b) as u32);
+            cur[u] = pos + 1;
         }
         for &(a, b) in &self.eps {
-            succ.entry(a).or_default().push((None, b));
+            let u = idx(a);
+            let pos = cur[u];
+            adj[pos] = (None, idx(b) as u32);
+            cur[u] = pos + 1;
         }
-        let mut seen: BTreeSet<(ONode, DState)> = BTreeSet::new();
-        let mut queue: VecDeque<(ONode, DState)> =
-            VecDeque::from([(ONode::S(root), DState::Absent)]);
-        while let Some((n, d)) = queue.pop_front() {
-            if !seen.insert((n, d)) {
-                continue;
-            }
-            for &(l, b) in succ.get(&n).into_iter().flatten() {
+        let mut seen: Vec<u32> = vec![0; total];
+        let root_i = root as usize;
+        seen[root_i] = dstate_bit(DState::Absent);
+        let mut queue: Vec<(u32, DState)> = vec![(root, DState::Absent)];
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (u, d) = queue[head];
+            head += 1;
+            for &(l, b) in &adj[off[u as usize]..off[u as usize + 1]] {
                 match d_step(ma, l, d) {
                     DStep::Accept => return Ok(true),
-                    DStep::Go(d2) => queue.push_back((b, d2)),
+                    DStep::Go(d2) => {
+                        let bit = dstate_bit(d2);
+                        if seen[b as usize] & bit == 0 {
+                            seen[b as usize] |= bit;
+                            queue.push((b, d2));
+                        }
+                    }
                     DStep::Dead => {}
                 }
             }
@@ -2537,19 +2726,19 @@ impl<'a> Composer<'a> {
                 .iter()
                 .map(|&(a, b)| (node_of(a), PreLabel::Eff(Label::Eps), node_of(b))),
         );
-        let mut adj: BTreeMap<NodeId, Vec<(PreLabel, NodeId)>> = BTreeMap::new();
+        let mut adj: Vec<Vec<(PreLabel, NodeId)>> = vec![Vec::new(); total as usize];
         for &(a, l, b) in &pre {
-            adj.entry(a).or_default().push((l, b));
+            adj[a as usize].push((l, b));
         }
         let entry = self.root_spec(root_cport, first, empty);
         // Reachability + lazy port assignment + deferred exposure of
         // symbolic subgraph returns.
         let cx = &self;
         let mut fs = Flat {
-            port_of: BTreeMap::new(),
+            port_of: FastMap::default(),
             port_roots: Vec::new(),
-            deferred: BTreeMap::new(),
-            live: BTreeSet::new(),
+            deferred: FastMap::default(),
+            live: vec![false; total as usize],
             edges: Vec::new(),
             work: VecDeque::from([FWork::Visit(entry)]),
             extra_inert: 0,
@@ -2562,44 +2751,50 @@ impl<'a> Composer<'a> {
             }
             match w {
                 FWork::Visit(n) => {
-                    if !fs.live.insert(n) {
+                    let ni = n as usize;
+                    if ni >= fs.live.len() {
+                        fs.live.resize(ni + 1, false);
+                    }
+                    if fs.live[ni] {
                         continue;
                     }
-                    let outs: Vec<(PreLabel, NodeId)> = adj.get(&n).cloned().unwrap_or_default();
-                    for (l, b) in outs {
-                        match l {
-                            PreLabel::Eff(e) => fs.edges.push((n, e, b)),
-                            PreLabel::RetIn { pat, bind, rel } => {
-                                fs.edges.push((n, Label::RetIn { pat, bind, rel }, b))
-                            }
-                            PreLabel::Call { target, arg } => {
-                                let arg2 = arg.map(|cp| fs.assign(cx, cp));
-                                fs.edges.push((n, Label::Call { target, arg: arg2 }, b));
-                            }
-                            PreLabel::CallF { fcport, arg } => {
-                                let target = CallTarget::Formal(fs.assign(cx, fcport));
-                                let arg2 = arg.map(|cp| fs.assign(cx, cp));
-                                fs.edges.push((n, Label::Call { target, arg: arg2 }, b));
-                            }
-                            PreLabel::RetOut { head, rel } => {
-                                let h = fs.head(cx, head);
-                                fs.edges.push((n, Label::RetOut { head: h, rel }, b));
-                            }
-                            PreLabel::RetOutSym { frame, head, rel } => {
-                                // Interface only if this frame's
-                                // subgraph is an exposed port.
-                                if fs.port_of.contains_key(&frame) {
+                    fs.live[ni] = true;
+                    if ni < adj.len() {
+                        for &(l, b) in &adj[ni] {
+                            match l {
+                                PreLabel::Eff(e) => fs.edges.push((n, e, b)),
+                                PreLabel::RetIn { pat, bind, rel } => {
+                                    fs.edges.push((n, Label::RetIn { pat, bind, rel }, b))
+                                }
+                                PreLabel::Call { target, arg } => {
+                                    let arg2 = arg.map(|cp| fs.assign(cx, cp));
+                                    fs.edges.push((n, Label::Call { target, arg: arg2 }, b));
+                                }
+                                PreLabel::CallF { fcport, arg } => {
+                                    let target = CallTarget::Formal(fs.assign(cx, fcport));
+                                    let arg2 = arg.map(|cp| fs.assign(cx, cp));
+                                    fs.edges.push((n, Label::Call { target, arg: arg2 }, b));
+                                }
+                                PreLabel::RetOut { head, rel } => {
                                     let h = fs.head(cx, head);
                                     fs.edges.push((n, Label::RetOut { head: h, rel }, b));
-                                } else {
-                                    fs.deferred
-                                        .entry(frame)
-                                        .or_default()
-                                        .push((n, head, rel, b));
+                                }
+                                PreLabel::RetOutSym { frame, head, rel } => {
+                                    // Interface only if this frame's
+                                    // subgraph is an exposed port.
+                                    if fs.port_of.contains_key(&frame) {
+                                        let h = fs.head(cx, head);
+                                        fs.edges.push((n, Label::RetOut { head: h, rel }, b));
+                                    } else {
+                                        fs.deferred
+                                            .entry(frame)
+                                            .or_default()
+                                            .push((n, head, rel, b));
+                                    }
                                 }
                             }
+                            fs.work.push_back(FWork::Visit(b));
                         }
-                        fs.work.push_back(FWork::Visit(b));
                     }
                 }
                 FWork::Sym(n, head, rel, b) => {
@@ -2632,10 +2827,10 @@ enum FWork {
 /// Flatten state: lazy port table, exposure-deferred returns,
 /// reachability, and the final edge list.
 struct Flat {
-    port_of: BTreeMap<CPortId, PortId>,
+    port_of: FastMap<CPortId, PortId>,
     port_roots: Vec<NodeId>,
-    deferred: BTreeMap<CPortId, Vec<(NodeId, CHead, CapRel, NodeId)>>,
-    live: BTreeSet<NodeId>,
+    deferred: FastMap<CPortId, Vec<(NodeId, CHead, CapRel, NodeId)>>,
+    live: Vec<bool>,
     edges: Vec<(NodeId, Label, NodeId)>,
     work: VecDeque<FWork>,
     extra_inert: u32,

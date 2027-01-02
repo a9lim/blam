@@ -436,12 +436,11 @@ pub(super) fn deliver_port(term: &Term, state: &RunCore) -> Option<Vec<Row>> {
         };
         if state.path == *continuation {
             bindings.push((invoked, CPort::First));
-        } else {
-            let mut inner = continuation.clone();
-            inner.push(Dir::B);
-            if state.path == inner {
-                bindings.push((invoked, CPort::Second));
-            }
+        } else if state.path.len() == continuation.len() + 1
+            && state.path.last() == Some(&Dir::B)
+            && state.path[..continuation.len()] == continuation[..]
+        {
+            bindings.push((invoked, CPort::Second));
         }
     }
     if bindings.is_empty() {
